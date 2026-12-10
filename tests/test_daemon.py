@@ -1084,6 +1084,20 @@ class HolderTest(unittest.TestCase):
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertIn("ran", out.stdout)
 
+    def test_what_a_release_leaves_behind_does_not_hold_the_job(self):
+        self.kwb("holder", "models", "--", "sh", "-c", "sleep 300 & exit 0")
+        began = time.time()
+        out = self.kwb("run", "--", "echo", "ran")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertLess(time.time() - began, 20)
+
+    def test_a_holder_a_running_light_job_uses_is_kept(self):
+        first = self.d.submit(["sleep", "30"], light=True, uses="models")
+        until(lambda: self.d.job(first)["state"] == "running")
+        second = self.d.submit(["true"], light=True)
+        until(lambda: self.d.job(second)["state"] == "done")
+        self.assertEqual(self.released(), 0)
+
     def test_the_tcp_door_cannot_set_a_holder(self):
         r = self.d.call("POST", "/holders", {"name": "x", "release": ["true"]}, tcp=True)
         self.assertEqual(r, {"http_status": 403})

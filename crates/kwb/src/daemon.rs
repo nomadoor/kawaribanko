@@ -30,7 +30,7 @@ use kawaribanko_proto::{
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
-use crate::estimate::{estimate, left_at_pace, remaining, written_after_steps, written_fraction, written_left};
+use crate::estimate::{estimate, remaining, written_after_steps, written_fraction, written_left, Pace};
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
@@ -360,9 +360,8 @@ pub struct Core {
     /// For each running job, the last progress line in its log and when it was first seen there:
     /// the time left counts down from then. The log's own time moves with every later line.
     progress_seen: std::cell::RefCell<HashMap<i64, (String, f64)>>,
-    /// Per running job, the first progress its log showed as (fraction, when written), to time
-    /// the pace from. A fraction that goes back (a new bar) starts over.
-    progress_from: std::cell::RefCell<HashMap<i64, (f64, f64)>>,
+    /// Per running job, the pace of the progress its log shows.
+    progress_pace: std::cell::RefCell<HashMap<i64, Pace>>,
 }
 
 type Ordered = (Vec<i64>, HashMap<i64, Job>, HashMap<i64, Estimate>);
@@ -384,7 +383,7 @@ impl Core {
             exit_codes: HashMap::new(),
             empty_scans: HashMap::new(),
             progress_seen: Default::default(),
-            progress_from: Default::default(),
+            progress_pace: Default::default(),
             sample: None,
             fed: 0,
             last_end: f64::NEG_INFINITY,
@@ -596,9 +595,17 @@ impl Core {
             env.extend(o.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))));
         }
         env.push((JOB_ENV.into(), job.token.clone()));
-        // Whatever holds the GPU loaded and idle is let go first, unless this job works through it.
+        // Whatever holds the GPU loaded and idle is let go first, unless this job or one already
+        // running (a light one beside it) works through it.
+        let mut used: Vec<String> = self
+            .store
+            .jobs("WHERE state IN ('starting','running') AND uses IS NOT NULL", [])?
+            .into_iter()
+            .filter_map(|j| j.uses)
+            .collect();
+        used.extend(job.uses.clone());
         let release: Vec<(String, Vec<String>)> =
-            self.holders()?.into_iter().filter(|(name, _)| job.uses.as_deref() != Some(name.as_str())).collect();
+            self.holders()?.into_iter().filter(|(name, _)| !used.contains(name)).collect();
         if !release.is_empty() {
             env.push((crate::shim::RELEASE_ENV.into(), json!(release).to_string()));
         }
@@ -1042,12 +1049,10 @@ impl Core {
                     .as_ref()
                     .and_then(|(tail, written)| Some((written_fraction(tail)?, *written)))
                     .and_then(|(fraction, written)| {
-                        let mut from = self.progress_from.borrow_mut();
-                        let first = from.entry(job.id).or_insert((fraction, written));
-                        if fraction < first.0 {
-                            *first = (fraction, written);
-                        }
-                        Some((left_at_pace(*first, (fraction, written))? - (now - written)).max(0.0))
+                        let mut paces = self.progress_pace.borrow_mut();
+                        let pace = paces.entry(job.id).or_insert_with(|| Pace::new(fraction, written));
+                        pace.see(fraction, written);
+                        pace.left(now)
                     })
                     .or_else(|| remaining(e.seconds, elapsed, &durations)),
             };
@@ -1058,7 +1063,7 @@ impl Core {
             running.push(RunningJob { job: Self::view(&job, e), elapsed, remaining: left });
         }
         self.progress_seen.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
-        self.progress_from.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
+        self.progress_pace.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
         ahead = ahead.filter(|a| a.is_finite());
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is

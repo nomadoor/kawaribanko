@@ -91,7 +91,8 @@ pub fn written_fraction(tail: &str) -> Option<f64> {
 fn percent(line: &str) -> Option<f64> {
     let end = line.rfind('%')?;
     let digits = line[..end].trim_end();
-    let start = digits.rfind(|c: char| !(c.is_ascii_digit() || c == '.')).map_or(0, |i| i + 1);
+    // Trimming keeps to character boundaries; the line may be Japanese up to the digits.
+    let start = digits.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.').len();
     let v: f64 = digits[start..].parse().ok()?;
     (0.0..=100.0).contains(&v).then_some(v / 100.0)
 }
@@ -100,18 +101,42 @@ fn count(line: &str) -> Option<f64> {
     line.char_indices().rev().filter(|&(_, c)| c == '/').find_map(|(i, _)| {
         let before = &line[..i];
         let after = &line[i + 1..];
-        let a = &before[before.rfind(|c: char| !c.is_ascii_digit()).map_or(0, |j| j + 1)..];
+        let a = &before[before.trim_end_matches(|c: char| c.is_ascii_digit()).len()..];
         let b = &after[..after.find(|c: char| !c.is_ascii_digit()).unwrap_or(after.len())];
         let (n, m): (f64, f64) = (a.parse().ok()?, b.parse().ok()?);
         (m > 1.0 && n <= m).then_some(n / m)
     })
 }
 
-/// Seconds left at the pace from `from` to `to`, each (fraction, seconds). None until the
-/// fraction has moved, and once it reaches the end: the job may go on past one bar.
-pub fn left_at_pace(from: (f64, f64), to: (f64, f64)) -> Option<f64> {
-    let (moved, took) = (to.0 - from.0, to.1 - from.1);
-    (moved > 0.0 && took > 0.0 && to.0 < 1.0).then(|| (1.0 - to.0) * took / moved)
+/// The pace of one running job's progress: the first value seen on the current bar and the
+/// last value, each with when it was first seen. A value that goes back is a new bar, so it
+/// starts over; a log written again without new progress does not move the times.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pace {
+    first: (f64, f64),
+    last: (f64, f64),
+}
+
+impl Pace {
+    pub fn new(fraction: f64, at: f64) -> Pace {
+        Pace { first: (fraction, at), last: (fraction, at) }
+    }
+
+    pub fn see(&mut self, fraction: f64, at: f64) {
+        if fraction < self.last.0 {
+            *self = Pace::new(fraction, at);
+        } else if fraction > self.last.0 {
+            self.last = (fraction, at);
+        }
+    }
+
+    /// Seconds left at `now`. None until the value has moved, and once it reaches the end: the
+    /// job may go on past one bar.
+    pub fn left(&self, now: f64) -> Option<f64> {
+        let (moved, took) = (self.last.0 - self.first.0, self.last.1 - self.first.1);
+        (moved > 0.0 && took > 0.0 && self.last.0 < 1.0)
+            .then(|| ((1.0 - self.last.0) * took / moved - (now - self.last.1)).max(0.0))
+    }
 }
 
 /// How long a finished run went on after its last step, as its log says
@@ -151,15 +176,43 @@ mod tests {
     }
 
     #[test]
+    fn progress_right_after_a_wide_character_is_read() {
+        assert_eq!(written_fraction("進捗45%\n"), Some(0.45));
+        assert_eq!(written_fraction("進み1/4\n"), Some(0.25));
+    }
+
+    #[test]
     fn the_newest_progress_line_counts() {
         assert_eq!(written_fraction("10/20\nepoch 3/4 done\nno progress\n"), Some(0.75));
     }
 
     #[test]
     fn time_left_follows_the_pace() {
-        assert_eq!(left_at_pace((0.2, 100.0), (0.4, 110.0)), Some(30.0));
-        assert_eq!(left_at_pace((0.2, 100.0), (0.2, 110.0)), None); // not moved yet
-        assert_eq!(left_at_pace((0.2, 100.0), (1.0, 110.0)), None); // past the end of a bar
+        let mut p = Pace::new(0.2, 100.0);
+        assert_eq!(p.left(100.0), None); // not moved yet
+        p.see(0.4, 110.0);
+        assert_eq!(p.left(110.0), Some(30.0));
+        assert_eq!(p.left(130.0), Some(10.0));
+        p.see(1.0, 120.0);
+        assert_eq!(p.left(120.0), None); // past the end of a bar
+    }
+
+    #[test]
+    fn a_log_written_again_without_new_progress_keeps_the_time() {
+        let mut p = Pace::new(0.25, 0.0);
+        p.see(0.5, 2.0);
+        p.see(0.5, 10.0); // another line, the same progress
+        assert_eq!(p.left(10.0), Some(0.0));
+    }
+
+    #[test]
+    fn progress_that_goes_back_starts_a_new_bar() {
+        let mut p = Pace::new(0.1, 0.0);
+        p.see(0.8, 7.0);
+        p.see(0.25, 8.0);
+        assert_eq!(p.left(8.0), None);
+        p.see(0.75, 10.0);
+        assert_eq!(p.left(10.0), Some(1.0));
     }
 
     #[test]

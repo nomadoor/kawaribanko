@@ -82,6 +82,10 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
                 if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0 {
                     return Err(std::io::Error::last_os_error());
                 }
+                // Its own group, so whatever it leaves behind can be ended with it.
+                if libc::setpgid(0, 0) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
                 Ok(())
             });
         }
@@ -105,6 +109,7 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
             if let Some(sig) = take_signal(set, 100) {
                 let _ = child.kill();
                 let _ = child.wait();
+                end_group(child.id());
                 return Some(sig);
             }
             waited += 100;
@@ -115,8 +120,21 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
                 break;
             }
         }
+        end_group(child.id());
     }
     None
+}
+
+/// Ends what a release command left behind in its group and reaps it: the shim is their
+/// subreaper, and would otherwise wait for them before it ends.
+fn end_group(leader: u32) {
+    let group = leader as libc::pid_t;
+    // SAFETY: plain syscalls on a process group this shim made.
+    unsafe {
+        if libc::killpg(group, libc::SIGKILL) == 0 {
+            while libc::waitpid(-group, std::ptr::null_mut(), 0) > 0 {}
+        }
+    }
 }
 
 /// The Windows helper: next to this kwb, else on the PATH.

@@ -1027,7 +1027,9 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                 .and_then(|p| p.to_str().map(|s| s.trim_end_matches(" (deleted)").to_string()))
                 .unwrap_or_else(|| "kwb".into());
             // This ComfyUI keeps its models after the job; other jobs have it let them go first.
-            let holder = format!("ComfyUI {host}:{port}");
+            // One name for one server: localhost and 127.0.0.1 reach the same ComfyUI.
+            let place = if matches!(host.as_str(), "localhost" | "::1" | "[::1]") { "127.0.0.1" } else { &host };
+            let holder = format!("ComfyUI {place}:{port}");
             ensure_daemon();
             let release = json!([&me, "__comfy-free", "--host", &host, "--port", port.to_string()]);
             if !try_post("/holders", &json!({"name": holder, "release": release})) {

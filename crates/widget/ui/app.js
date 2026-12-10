@@ -175,7 +175,8 @@ if (typeof document !== 'undefined') {
   function timeDots(seconds, pitch, r) {
     const n = el('div', 'num'), unit = t => el('span', 'unit', t);
     if (seconds == null) { n.append(dots('?', pitch, r)); return n }
-    if (seconds < M - .5) { n.append(dots(String(Math.max(1, Math.round(seconds))), pitch, r), unit('s')); return n }
+    // Whole seconds counted down (59.7 is 59 s, never 60 s); a minute and more is minutes.
+    if (seconds < M) { n.append(dots(String(Math.max(1, Math.floor(seconds))), pitch, r), unit('s')); return n }
     const m = Math.max(1, Math.round(seconds / M));
     if (m < 60) n.append(dots(String(m), pitch, r), unit('m'));
     else {
