@@ -8,7 +8,8 @@
 //! owner plays with by hand are not protected. Where power cannot be read, utilization decides.
 //!
 //! Stopping needs `stop_after` high samples in a row and going back needs `resume_after` quiet
-//! ones, so a short spike or gap does not flip the state. An unreadable sample is
+//! ones, so a short spike or gap does not flip the state. Right after a job of ours, `stop_after`
+//! quiet ones are enough: that many would have shown someone starting. An unreadable sample is
 //! "unmeasurable", never zero.
 //!
 //! Inside WSL, `nvidia-smi` gives device totals but no process list; processes holding `/dev/dxg`
@@ -202,7 +203,10 @@ impl OutsideDetector {
         } else {
             self.quiet_run += 1;
             self.high_run = 0;
-            if self.state != GpuState::Free && self.quiet_run >= self.resume_after {
+            // Right after our job, as many quiet samples as it takes to see someone starting are
+            // enough; coming back from someone else's use takes the longer wait.
+            let enough = if self.state == GpuState::Settling { self.stop_after } else { self.resume_after };
+            if self.state != GpuState::Free && self.quiet_run >= enough {
                 self.state = GpuState::Free;
                 self.need_quiet = false;
             }
@@ -369,8 +373,8 @@ mod tests {
         d.quiet(3);
         d.feed(&[at(95, 58.0)], true);
         d.0.job_ended();
-        assert_eq!(d.quiet(2), Settling);
-        assert_eq!(d.quiet(1), Free);
+        assert_eq!(d.quiet(1), Settling);
+        assert_eq!(d.quiet(1), Free); // stop_after quiet samples, not resume_after
     }
 
     #[test]
@@ -380,7 +384,7 @@ mod tests {
         d.0.job_ended();
         d.feed(&[None], false);
         assert_eq!(d.feed(&[at(95, 58.0)], true), Settling); // another light job still runs
-        assert_eq!(d.quiet(2), Settling);
+        assert_eq!(d.quiet(1), Settling);
         assert_eq!(d.quiet(1), Free);
     }
 

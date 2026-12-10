@@ -10,6 +10,10 @@
 //! On SIGTERM or SIGINT it passes the signal to every descendant, adopted orphans included, and
 //! keeps waiting for them.
 //!
+//! Before the command, it runs the release commands the daemon gave in `KAWARIBANKO_RELEASE`
+//! (a JSON list of `[name, argv]`): what holds the GPU loaded and idle lets go first. They run
+//! one by one, each cut off after a minute, and their failure does not stop the job.
+//!
 //! A Windows program (`blender.exe ...`) is run through `kwb-winrun.exe`, which keeps it and
 //! everything it starts in a Job Object: the shim sees only the WSL side of a Windows program,
 //! so without the helper it could neither wait for what Blender starts nor stop it.
@@ -57,6 +61,63 @@ fn take_signal(set: &libc::sigset_t, ms: i64) -> Option<i32> {
 }
 
 pub const HELPER: &str = "kwb-winrun.exe";
+
+/// Where the daemon puts the release commands for the shim.
+pub const RELEASE_ENV: &str = "KAWARIBANKO_RELEASE";
+const RELEASE_LIMIT_MS: i64 = 60_000;
+
+/// Runs each release command to its end or its limit. A stop signal ends the waiting and is
+/// returned, so the job is not started.
+fn release_holders(set: &libc::sigset_t) -> Option<i32> {
+    let list: Vec<(String, Vec<String>)> =
+        std::env::var(RELEASE_ENV).ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
+    for (name, argv) in list.into_iter().filter(|(_, a)| !a.is_empty()) {
+        println!("kawaribanko: {name} を下ろす");
+        let mut command = Command::new(&argv[0]);
+        command.args(&argv[1..]).env_remove(RELEASE_ENV);
+        let mask = *set;
+        // SAFETY: sigprocmask is async-signal-safe; the stop signals are blocked only for the shim.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = match command.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("kawaribanko: {name} を下ろすコマンドを起こせない: {e}");
+                continue;
+            }
+        };
+        let mut waited = 0;
+        loop {
+            match child.try_wait() {
+                Ok(Some(st)) if !st.success() => {
+                    eprintln!("kawaribanko: {name} を下ろすコマンドが失敗した（{st}）");
+                    break;
+                }
+                Ok(Some(_)) | Err(_) => break,
+                Ok(None) => {}
+            }
+            if let Some(sig) = take_signal(set, 100) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Some(sig);
+            }
+            waited += 100;
+            if waited >= RELEASE_LIMIT_MS {
+                eprintln!("kawaribanko: {name} を下ろすのに1分かかっても終わらないので、待たずに始める");
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
+    None
+}
 
 /// The Windows helper: next to this kwb, else on the PATH.
 fn find_helper() -> Option<OsString> {
@@ -145,9 +206,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         write_exit(&exit_file, 128 + sig);
         return 128 + sig;
     }
+    if let Some(sig) = release_holders(&set) {
+        write_exit(&exit_file, 128 + sig);
+        return 128 + sig;
+    }
     let cmd = through_helper(cmd, find_helper().as_deref(), windows_name);
     let mut command = Command::new(&cmd[0]);
-    command.args(&cmd[1..]);
+    command.args(&cmd[1..]).env_remove(RELEASE_ENV);
     // SAFETY: sigprocmask is async-signal-safe; the set lives on this stack until spawn returns.
     unsafe {
         command.pre_exec(move || {

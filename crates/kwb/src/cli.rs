@@ -5,6 +5,7 @@
 //!   kwb status [--json]      kwb wait ID      kwb logs ID [-f]     kwb show ID     kwb users
 //!   kwb hold | release       kwb move ID (--top | --last | --before ID)    kwb auto
 //!   kwb cancel ID [--force]  kwb daemon
+//!   kwb holder [NAME [--remove | -- RELEASE-CMD...]]   (what to let go before other jobs)
 
 use std::io::{IsTerminal, Read, Seek, SeekFrom, Write};
 use std::os::unix::process::CommandExt;
@@ -71,6 +72,9 @@ enum Cmd {
         /// 送り直しても二重に並ばないための印。同じ印なら同じ作業になる
         #[arg(long)]
         submit_id: Option<String>,
+        /// この作業が使う居座り（kwb holder の名前）。始める前にほかの居座りは下ろすが、これは下ろさない
+        #[arg(long)]
+        uses: Option<String>,
         /// 走らせるコマンド（-- のあとに書く）
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
@@ -139,6 +143,17 @@ enum Cmd {
     },
     /// 窓口の外でGPUにつながっているプロセス
     Users,
+    /// 居座り（GPUにモデルを載せたまま待つサーバーなど）。作業を始める前に、その作業が使わない居座りを下ろす。
+    /// 名前なしで一覧、名前と -- のあとのコマンドで登録、--remove で外す。kwb comfy は自分のComfyUIを登録する
+    Holder {
+        name: Option<String>,
+        /// 外す
+        #[arg(long)]
+        remove: bool,
+        /// 下ろすコマンド（-- のあとに書く）
+        #[arg(last = true)]
+        release: Vec<String>,
+    },
     /// 一時停止（走っている作業は最後まで走る。次を始めない）
     Hold,
     /// 一時停止をやめる
@@ -801,6 +816,36 @@ fn limit_of(given: Option<f64>) -> Option<f64> {
     }
 }
 
+fn cmd_holder(name: Option<String>, remove: bool, release: Vec<String>) -> i32 {
+    let all: Value = must(call("GET", "/holders", None));
+    let Some(name) = name else {
+        let all = all.as_object().cloned().unwrap_or_default();
+        if all.is_empty() {
+            println!("居座りはない");
+        }
+        for (name, argv) in all {
+            let words: Vec<&str> = argv.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+            println!("{name}\t{}", words.join(" "));
+        }
+        return 0;
+    };
+    if remove || !release.is_empty() {
+        let release = if remove { Value::Null } else { json!(release) };
+        must::<Value>(call("POST", "/holders", Some(&json!({"name": name, "release": release}))));
+        return 0;
+    }
+    match all.get(&name).and_then(Value::as_array) {
+        Some(argv) => {
+            println!("{}", argv.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(" "));
+            0
+        }
+        None => {
+            eprintln!("kawaribanko: {name} という居座りはない");
+            1
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn cmd_run(
     label: Option<String>,
@@ -812,6 +857,7 @@ fn cmd_run(
     quiet: bool,
     wait_limit: Option<f64>,
     submit_id: Option<String>,
+    uses: Option<String>,
     mut cmd: Vec<String>,
 ) -> i32 {
     if cmd.first().map(String::as_str) == Some("--") {
@@ -836,7 +882,7 @@ fn cmd_run(
     }
     let body = json!({
         "cmd": cmd, "cwd": cwd, "env": env, "label": label, "key": key, "eta": eta,
-        "light": light, "after": after, "session": who(),
+        "light": light, "after": after, "session": who(), "uses": uses,
         // One mark for every resend, also when an empty one was given.
         "submit_id": submit_id.filter(|s| !s.is_empty()).unwrap_or_else(|| crate::store::random_hex(16)),
     });
@@ -954,8 +1000,8 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
     let cli = Cli::parse_from(args);
     match cli.command {
         Cmd::Daemon => daemon::serve(),
-        Cmd::Run { label, key, eta, light, after, detach, quiet, wait_limit, submit_id, cmd } => {
-            cmd_run(label, key, eta, light, after, detach, quiet, wait_limit, submit_id, cmd)
+        Cmd::Run { label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, cmd } => {
+            cmd_run(label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, cmd)
         }
         Cmd::Comfy { workflow, port, host, label, key, eta, after, detach, quiet, wait_limit, submit_id } => {
             let path = std::fs::canonicalize(&workflow)
@@ -965,6 +1011,16 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                 .ok()
                 .and_then(|p| p.to_str().map(|s| s.trim_end_matches(" (deleted)").to_string()))
                 .unwrap_or_else(|| "kwb".into());
+            // This ComfyUI keeps its models after the job; other jobs have it let them go first.
+            let holder = format!("ComfyUI {host}:{port}");
+            ensure_daemon();
+            must::<Value>(call(
+                "POST",
+                "/holders",
+                Some(
+                    &json!({"name": holder, "release": [&me, "__comfy-free", "--host", &host, "--port", port.to_string()]}),
+                ),
+            ));
             let cmd = vec![
                 me,
                 "__comfy".into(),
@@ -976,7 +1032,7 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             ];
             let label = label.or_else(|| Some(format!("ComfyUI {stem}")));
             let key = key.or_else(|| Some(format!("comfy:{stem}")));
-            cmd_run(label, key, eta, false, after, detach, quiet, wait_limit, submit_id, cmd)
+            cmd_run(label, key, eta, false, after, detach, quiet, wait_limit, submit_id, Some(holder), cmd)
         }
         other => {
             if !matches!(other, Cmd::Wait { .. } | Cmd::Logs { .. } | Cmd::Feed) {
@@ -1002,6 +1058,7 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                 Cmd::Wait { id, timeout, logs } => follow(id, limit_of(timeout), !logs, false, 0),
                 Cmd::Logs { id, follow: f, tail, timeout } => cmd_logs(id, f, tail, timeout),
                 Cmd::Show { id, json: as_json } => cmd_show(id, as_json),
+                Cmd::Holder { name, remove, release } => cmd_holder(name, remove, release),
                 Cmd::Users => {
                     let users: Vec<GpuUser> = must(call_t("GET", "/users", None, 30.0));
                     for u in users {

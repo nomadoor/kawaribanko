@@ -14,7 +14,7 @@ kwb status
 
 | コマンド | すること |
 |---|---|
-| `kwb run [--label] [--key] [--eta 40m] [--light] [--after ID] [--detach] [--quiet] [--wait-limit 8m] -- CMD...` | 順番を待ってから走らせる |
+| `kwb run [--label] [--key] [--eta 40m] [--light] [--after ID] [--uses NAME] [--detach] [--quiet] [--wait-limit 8m] -- CMD...` | 順番を待ってから走らせる |
 | `kwb comfy WORKFLOW.json --port N [--host H] [--label] [--key] [--eta] [--detach] ...` | ComfyUIの生成を一本、順番が来てから投げ、終わるまでを一つの作業にする |
 | `kwb status [--json]` | 走っている作業、待っている順、始まる見込み、最近終わった作業 |
 | `kwb wait ID [--timeout 8m] [--logs]` | 終わるまで待ち、その作業の終了コードで戻る |
@@ -25,6 +25,7 @@ kwb status
 | `kwb auto` | 自動の並べ方に戻す |
 | `kwb cancel ID [--force]` | 取り消す。走っていればSIGTERMで止める。`--force` はSIGKILL |
 | `kwb users` | 窓口の外でGPUにつながっているプロセス（分かる範囲） |
+| `kwb holder [NAME [--remove \| -- CMD...]]` | 居座りの一覧、登録、外す（下の「居座り」） |
 
 ## AIのエージェントが使うとき
 
@@ -83,10 +84,21 @@ ComfyUIはいつも立っているサーバーなので、`kwb run curl ...` で
 
 - ワークフローは、ComfyUIの「Export (API)」で保存したもの。画面用の形は断る
 - 投げる前に、ポートと印（`extra_data` の `kawaribanko`）をログに書く。投げた返事が来なかったときは、キューと履歴を印で探す。見つからなくても投げ直さない（同じ生成が二つ走るから）
-- 生成のあいだは、ComfyUIの WebSocket（`/ws`）からステップの進みを受け、`kawaribanko: 進み 3/8（KSampler）、残り約5秒` とログに書く。残りは2ステップ目からの速さで出す（1ステップ目にはモデルの読み込みが混じるから）。デーモンはこの行があれば、前の実績より優先して残りに使い、そこに同じ種類の前の回の「最後のステップのあと」（デコード、保存、モデルを下ろす時間。終わりにログに書く）を足す。WebSocket につながらなければ、進みなしで同じように動く
-- 終わったら、書き出したファイルをログに出し、`/free` でモデルを下ろして、VRAMが減りきるのを待つ（15秒まで）。そのポートでほかの生成が走っているか待っているときは `/free` しない（ほかの人のモデルまで下ろすから）
+- 生成のあいだは、ComfyUIの WebSocket（`/ws`）からステップの進みを受け、`kawaribanko: 進み 3/8（KSampler）、残り約5秒` とログに書く。残りは2ステップ目からの速さで出す（1ステップ目にはモデルの読み込みが混じるから）。デーモンはこの行があれば、前の実績より優先して残りに使い、そこに同じ種類の前の回の「最後のステップのあと」（デコードと保存の時間。終わりにログに書く）を足す。WebSocket につながらなければ、進みなしで同じように動く
+- 終わったら、書き出したファイルをログに出す
 - 取り消すと、この生成だけをComfyUIのキューから外すか、走っていれば止め、キューを出るまで見届ける（30秒まで）。止めるときは `prompt_id` を添えるので、新しいComfyUIならほかの生成は止まらない。古いComfyUIはそのとき走っているものを止める
 - ラベルの既定は `ComfyUI ワークフローの名前`、見込みの種類（`--key`）の既定は `comfy:ワークフローの名前`
+- 終わってもモデルは下ろさない。同じComfyUIの次の生成は、読み込みなしですぐ走る。そのComfyUIを `ComfyUI ホスト:ポート` という居座りとして登録し、ほかの作業が始まる前に下ろさせる
+
+## 居座り
+
+GPUにモデルを載せたまま待つもの（ComfyUI、モデルを置いておくサーバーなど）を居座りと呼ぶ。作業を始める直前に、その作業が使わない居座りをすべて下ろす。レンダリングや学習は空いたVRAMで始まり、同じ居座りを使う作業が続くあいだは載せたままになる。
+
+- `kwb holder 名前 -- 下ろすコマンド` で登録する。例: `kwb holder ollama -- ollama stop llama3`
+- `kwb run --uses 名前` の作業の前では、その居座りは下ろさない
+- 下ろすコマンドは作業のログに出る。失敗しても、1分たっても終わらなくても、作業は始める
+- `kwb comfy` は自分のComfyUIを登録する。その下ろし方は、`/free` を送ってVRAMが減りきるのを待つ（15秒まで）。そのComfyUIでほかの生成が走っているか待っているときは `/free` しない
+- 登録はTCPの窓口からはできない（デーモンが走らせるコマンドになるから）
 
 ## 決まりごと
 
@@ -175,7 +187,7 @@ cargo build --release --manifest-path \\wsl.localhost\Ubuntu\home\<you>\kawariba
 |---|---|
 | `crates/proto` | デーモンが返す JSON の型（`status`、`jobs/ID`、`users`）。CLI と窓が同じ型を使う |
 | `crates/kwb` | デーモン、CLI、作業の監督。順番（`order.rs`）、見込み（`estimate.rs`）、GPUの判定（`gpu.rs`）、/proc の見張り（`procs.rs`）、SQLite（`store.rs`）、HTTP（`http.rs`）、ComfyUIの進みを読む WebSocket（`ws.rs`） |
-| `crates/kwb/src/comfy.rs` | `kwb comfy` の中身（`kwb __comfy`）。ComfyUIに投げて、終わるまで見て、モデルを下ろす |
+| `crates/kwb/src/comfy.rs` | `kwb comfy` の中身（`kwb __comfy`）。ComfyUIに投げて、終わるまで見る。居座りとしての下ろし方（`kwb __comfy-free`） |
 | `crates/kwb/src/hook.rs` | `kwb hook`。Claude Code のフック。窓口の外のGPUの作業を断る |
 | `crates/kwb/src/line.rs` | `kwb line`。Claude Code のステータスラインに出す一行 |
 | `crates/kwb/src/feed.rs` | `kwb feed`。窓のための行の出入り口 |

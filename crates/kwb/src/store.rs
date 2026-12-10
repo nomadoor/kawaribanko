@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   session TEXT, light INTEGER NOT NULL DEFAULT 0, after INTEGER, eta_declared REAL,
   state TEXT NOT NULL, submitted_at REAL NOT NULL, started_at REAL, ended_at REAL,
   exit_code INTEGER, pid INTEGER, pid_start TEXT, cancel INTEGER NOT NULL DEFAULT 0, log TEXT,
-  reason TEXT
+  reason TEXT, uses TEXT
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 ";
@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS jobs_ended ON jobs(ended_at);
 
 /// Columns added after the first databases were made, with what old rows get. Those databases
 /// exist only on the owner's own PC, from before the first commit; nothing was ever published.
-const ADDED_COLUMNS: [(&str, &str); 16] = [
+const ADDED_COLUMNS: [(&str, &str); 17] = [
     ("submit_id", "TEXT"),
     ("token", "TEXT"),
     ("label", "TEXT"),
@@ -48,6 +48,7 @@ const ADDED_COLUMNS: [(&str, &str); 16] = [
     ("cancel", "INTEGER NOT NULL DEFAULT 0"),
     ("log", "TEXT"),
     ("reason", "TEXT"),
+    ("uses", "TEXT"),
 ];
 
 pub fn random_hex(bytes: usize) -> String {
@@ -80,6 +81,8 @@ pub struct Job {
     pub cancel: i64,
     pub log: Option<String>,
     pub reason: Option<String>,
+    /// The holder this job works through (see `daemon::Core::holders`): left loaded at its start.
+    pub uses: Option<String>,
 }
 
 impl Job {
@@ -107,6 +110,7 @@ impl Job {
             cancel: r.get("cancel")?,
             log: r.get("log")?,
             reason: r.get("reason")?,
+            uses: r.get("uses")?,
         })
     }
 

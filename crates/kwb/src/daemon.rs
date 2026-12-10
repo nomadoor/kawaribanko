@@ -14,7 +14,7 @@
 //! carry the secret from `<home>/token`, which only the owner can read, and must not come from a
 //! browser.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -409,6 +409,10 @@ impl Core {
         let label = opt_str(body, "label")?;
         let key = opt_str(body, "key")?;
         let session = opt_str(body, "session")?;
+        let uses = opt_str(body, "uses")?.filter(|u| !u.is_empty());
+        if let Some(u) = uses {
+            holder_name(u)?;
+        }
         let submit_id = opt_str(body, "submit_id")?.filter(|s| !s.is_empty());
         let texts = cmd
             .iter()
@@ -442,7 +446,7 @@ impl Core {
         let id = self.store.tx(|s| {
             s.exec(
                 "INSERT INTO jobs(submit_id, token, label, key, cmd, cwd, env, session, light, after, eta_declared,
-                 state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
+                 uses, state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
                 params![
                     submit_id,
                     random_hex(16),
@@ -455,6 +459,7 @@ impl Core {
                     light as i64,
                     after,
                     eta,
+                    uses,
                     now()
                 ],
             )?;
@@ -587,6 +592,12 @@ impl Core {
             env.extend(o.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))));
         }
         env.push((JOB_ENV.into(), job.token.clone()));
+        // Whatever holds the GPU loaded and idle is let go first, unless this job works through it.
+        let release: Vec<(String, Vec<String>)> =
+            self.holders()?.into_iter().filter(|(name, _)| job.uses.as_deref() != Some(name.as_str())).collect();
+        if !release.is_empty() {
+            env.push((crate::shim::RELEASE_ENV.into(), json!(release).to_string()));
+        }
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
@@ -943,6 +954,33 @@ impl Core {
         Ok(())
     }
 
+    // --- holders -------------------------------------------------------------------------------
+
+    /// Things that keep the GPU loaded while idle (a ComfyUI with its models, a model server),
+    /// each with the command that lets go. Before a job starts, every holder it does not work
+    /// through is let go, so it finds the VRAM free; a job through the same holder keeps it loaded.
+    pub fn holders(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        Ok(self.store.meta("holders")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    /// Adds or replaces a holder, or takes it away when `release` is null.
+    pub fn set_holder(&mut self, body: &Map<String, Value>) -> Result<()> {
+        let name = holder_name(opt_str(body, "name")?.unwrap_or(""))?.to_string();
+        let mut all = self.holders()?;
+        match body.get("release") {
+            None | Some(Value::Null) => {
+                all.remove(&name);
+            }
+            Some(Value::Array(a))
+                if !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.contains('\0'))) =>
+            {
+                all.insert(name, a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+            }
+            Some(_) => return bad("release must be a non-empty list of strings, or null"),
+        }
+        Ok(self.store.set_meta("holders", &json!(all))?)
+    }
+
     pub fn set_hold(&mut self, on: bool) -> Result<()> {
         self.store.tx(|s| {
             s.set_meta("hold", &json!(on))?;
@@ -1205,6 +1243,7 @@ impl Daemon {
             "GET" => match parts.as_slice() {
                 ["status"] => answer(locked(&self.core).status().map(|s| json!(s))),
                 ["users"] => answer(self.users().map(|u| json!(u))),
+                ["holders"] => answer(locked(&self.core).holders().map(|h| json!(h))),
                 ["jobs", n] if number(n).is_some() => match locked(&self.core).job(number(n).unwrap()) {
                     Ok(Some(j)) => (200, json!(j)),
                     Ok(None) => (404, json!({"error": "no such job"})),
@@ -1241,6 +1280,9 @@ impl Daemon {
                         );
                         answer(r.map(|r| json!({"ok": r == "cancelled" || r == "stopping", "result": r})))
                     }
+                    // A holder is a command the daemon runs, so it comes only through the socket.
+                    ["holders"] if !allow_submit => (403, json!({"error": "holders are set through the CLI's socket"})),
+                    ["holders"] => answer(locked(&self.core).set_holder(&body).map(|_| json!({"ok": true}))),
                     ["hold"] => answer(locked(&self.core).set_hold(true).map(|_| json!({"ok": true}))),
                     ["release"] => answer(locked(&self.core).set_hold(false).map(|_| json!({"ok": true}))),
                     ["move"] => answer(locked(&self.core).move_job(&body).map(|ok| json!({"ok": ok}))),
@@ -1251,6 +1293,14 @@ impl Daemon {
             _ => (404, json!({"error": "not found"})),
         }
     }
+}
+
+/// A holder's name: what `--uses` gives and `kwb holder` lists.
+fn holder_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return bad("a holder's name is 1 to 80 characters, none of them control characters");
+    }
+    Ok(name)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
