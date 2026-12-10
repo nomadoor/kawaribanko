@@ -194,6 +194,21 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 #[derive(Debug)]
 struct Unreachable(std::io::Error);
 
+/// A POST whose failure the caller can live with: whether the daemon took it.
+fn try_post(path: &str, body: &Value) -> bool {
+    let secret = daemon::read_token(&daemon::home()).unwrap_or_default();
+    let data = body.to_string().into_bytes();
+    http::call_unix(
+        &daemon::socket_path(),
+        "POST",
+        path,
+        &[("Content-Type", "application/json"), (CLIENT_HEADER, &secret)],
+        Some(&data),
+        Duration::from_secs(5),
+    )
+    .is_ok_and(|r| r.status == 200)
+}
+
 fn call_raw(method: &str, path: &str, body: Option<&Value>, timeout: f64) -> Result<Value, Unreachable> {
     let secret = daemon::read_token(&daemon::home()).unwrap_or_default();
     let data = body.map(|b| b.to_string().into_bytes());
@@ -1014,13 +1029,13 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             // This ComfyUI keeps its models after the job; other jobs have it let them go first.
             let holder = format!("ComfyUI {host}:{port}");
             ensure_daemon();
-            must::<Value>(call(
-                "POST",
-                "/holders",
-                Some(
-                    &json!({"name": holder, "release": [&me, "__comfy-free", "--host", &host, "--port", port.to_string()]}),
-                ),
-            ));
+            let release = json!([&me, "__comfy-free", "--host", &host, "--port", port.to_string()]);
+            if !try_post("/holders", &json!({"name": holder, "release": release})) {
+                // A daemon from before holders: the generation still goes, its models stay loaded.
+                eprintln!(
+                    "kawaribanko: 窓口が古く、このComfyUIを居座りとして登録できない。窓口を起こし直すと登録できる"
+                );
+            }
             let cmd = vec![
                 me,
                 "__comfy".into(),
