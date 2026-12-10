@@ -1,0 +1,174 @@
+//! How long a job will take, from earlier runs of the same kind of job.
+//!
+//! The median of the recent successful runs, with their range and count. A declared `--eta` wins
+//! over that median, because it speaks about this run (more frames, more steps); it is scaled by
+//! how earlier declarations of this kind compared with what really happened (borrowed from
+//! gpushift), so a habit of declaring half the real time is corrected. Past its estimate, a
+//! running job's remaining time comes from the earlier runs that took longer than it has run so far.
+
+use kawaribanko_proto::Estimate;
+
+const RECENT: usize = 10;
+
+fn median(values: &[f64]) -> f64 {
+    let mut v = values.to_vec();
+    v.sort_by(f64::total_cmp);
+    let n = v.len();
+    if n % 2 == 1 {
+        v[n / 2]
+    } else {
+        (v[n / 2 - 1] + v[n / 2]) / 2.0
+    }
+}
+
+/// `history` holds (actual seconds, declared seconds or None), newest last.
+pub fn estimate(history: &[(f64, Option<f64>)], declared: Option<f64>) -> Estimate {
+    let recent = &history[history.len().saturating_sub(RECENT)..];
+    if let Some(declared) = declared {
+        // Only sane pairs, and a bounded correction: a 1e-300 declaration must not blow it up.
+        let ratios: Vec<f64> = recent
+            .iter()
+            .filter_map(|&(actual, decl)| match decl {
+                Some(d) if d >= 1.0 && actual > 0.0 => Some(actual / d),
+                _ => None,
+            })
+            .collect();
+        let factor = if ratios.is_empty() { 1.0 } else { median(&ratios).clamp(0.1, 10.0) };
+        return Estimate {
+            seconds: Some(declared * factor),
+            low: None,
+            high: None,
+            count: ratios.len() as i64,
+            source: "declared".into(),
+        };
+    }
+    if !recent.is_empty() {
+        let durations: Vec<f64> = recent.iter().map(|&(a, _)| a).collect();
+        return Estimate {
+            seconds: Some(median(&durations)),
+            low: durations.iter().copied().reduce(f64::min),
+            high: durations.iter().copied().reduce(f64::max),
+            count: durations.len() as i64,
+            source: "history".into(),
+        };
+    }
+    Estimate::unknown()
+}
+
+pub fn remaining(expected: Option<f64>, elapsed: f64, durations: &[f64]) -> Option<f64> {
+    let expected = expected?;
+    if elapsed < expected {
+        return Some(expected - elapsed);
+    }
+    let longer: Vec<f64> = durations.iter().copied().filter(|&d| d > elapsed).collect();
+    if longer.is_empty() {
+        None
+    } else {
+        Some(median(&longer) - elapsed)
+    }
+}
+
+/// The time left that a job last wrote in its log, as `kawaribanko: 進み 3/8（…）、残り約5秒`
+/// (`kwb comfy` does, from ComfyUI's steps). None when its last progress line has no time left.
+/// Returns that line too, so a reader can tell a new line from the same one read again.
+pub fn written_left(tail: &str) -> Option<(String, f64)> {
+    let line = tail.lines().rev().find(|l| l.starts_with("kawaribanko: 進み "))?;
+    let rest = line.split("、残り約").nth(1)?;
+    Some((line.to_string(), rest.strip_suffix("秒")?.parse::<f64>().ok()?))
+}
+
+/// How long a finished run went on after its last step, as its log says
+/// (`kawaribanko: 最後のステップのあと 6.1秒`).
+pub fn written_after_steps(log: &str) -> Option<f64> {
+    let line = log.lines().rev().find(|l| l.starts_with("kawaribanko: 最後のステップのあと "))?;
+    line.trim_start_matches("kawaribanko: 最後のステップのあと ").strip_suffix("秒")?.parse::<f64>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_finished_log_tells_the_time_after_the_steps() {
+        assert_eq!(written_after_steps("x\nkawaribanko: 最後のステップのあと 6.1秒\n"), Some(6.1));
+        assert_eq!(written_after_steps("kawaribanko: 生成が終わった\n"), None);
+    }
+
+    #[test]
+    fn the_last_progress_line_tells_the_time_left() {
+        let log = "kawaribanko: 進み 2/8（KSampler）、残り約9秒\nkawaribanko: 進み 3/8（KSampler）、残り約5秒\nother\n";
+        assert_eq!(written_left(log).map(|(_, l)| l), Some(5.0));
+        assert_eq!(written_left("kawaribanko: 進み 1/4（Upscale）\n"), None);
+        assert_eq!(written_left("nothing\n"), None);
+    }
+
+    #[test]
+    fn unknown_without_history_or_declaration() {
+        let e = estimate(&[], None);
+        assert_eq!(e.source, "unknown");
+        assert_eq!(e.seconds, None);
+    }
+
+    #[test]
+    fn history_median_with_range_and_count() {
+        let e = estimate(&[(100.0, None), (300.0, None), (200.0, None)], None);
+        assert_eq!(
+            (e.seconds, e.low, e.high, e.count, e.source.as_str()),
+            (Some(200.0), Some(100.0), Some(300.0), 3, "history")
+        );
+    }
+
+    #[test]
+    fn a_declaration_alone_is_used_as_is() {
+        let e = estimate(&[], Some(60.0));
+        assert_eq!((e.seconds, e.source.as_str()), (Some(60.0), "declared"));
+    }
+
+    #[test]
+    fn a_declaration_is_corrected_by_past_actual_over_declared() {
+        // earlier runs took twice what was declared
+        let e = estimate(&[(200.0, Some(100.0)), (400.0, Some(200.0))], Some(50.0));
+        assert_eq!((e.seconds, e.count, e.source.as_str()), (Some(100.0), 2, "declared"));
+    }
+
+    #[test]
+    fn a_declaration_wins_over_history_without_declarations() {
+        let e = estimate(&[(300.0, None), (300.0, None)], Some(60.0));
+        assert_eq!((e.seconds, e.source.as_str()), (Some(60.0), "declared"));
+    }
+
+    #[test]
+    fn a_tiny_declaration_does_not_blow_up_the_correction() {
+        let e = estimate(&[(100.0, Some(1e-300)), (100.0, Some(50.0))], Some(60.0));
+        assert_eq!(e.seconds, Some(120.0)); // only the sane pair counts
+        let e = estimate(&[(1000.0, Some(1.0))], Some(60.0));
+        assert_eq!(e.seconds, Some(600.0)); // the correction is capped at 10x
+    }
+
+    #[test]
+    fn only_the_last_ten_runs_count() {
+        let mut h = vec![(1000.0, None); 20];
+        h.extend(vec![(10.0, None); 10]);
+        assert_eq!(estimate(&h, None).seconds, Some(10.0));
+    }
+
+    #[test]
+    fn remaining_before_the_estimate() {
+        assert_eq!(remaining(Some(300.0), 100.0, &[300.0]), Some(200.0));
+    }
+
+    #[test]
+    fn remaining_past_the_estimate_uses_longer_past_runs() {
+        assert_eq!(remaining(Some(300.0), 400.0, &[300.0, 500.0, 700.0]), Some(200.0));
+    }
+
+    #[test]
+    fn remaining_past_every_past_run_is_unknown() {
+        assert_eq!(remaining(Some(300.0), 800.0, &[300.0, 500.0]), None);
+    }
+
+    #[test]
+    fn remaining_of_an_unknown_estimate_is_unknown() {
+        assert_eq!(remaining(None, 10.0, &[]), None);
+    }
+}

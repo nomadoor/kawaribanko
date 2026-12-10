@@ -1,0 +1,206 @@
+<!doctype html><html><head><meta charset="utf-8">
+<!-- The decided form of the widget (2026-12-09): a header that holds the corners and the
+     window's buttons (folded, it carries the soonest lane's fill), one lane per running job (another PC's in teal), then the queue and
+     this PC. crates/widget/ui is built from it. -->
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500&display=swap" rel="stylesheet">
+<style>
+body{margin:0;background:#3a3a3a;display:flex;gap:40px;justify-content:center;align-items:flex-start;padding:40px;font-family:Inter,"Noto Sans JP",sans-serif}
+.col{display:flex;flex-direction:column;gap:12px;align-items:center}
+.lbl{color:#bbb;font-size:13px}
+/* one spacing step: 4px. card padding 20, hero padding 16/20 */
+.kw{--acc:#ff5a2e;--pad:20px;font-family:Inter,"Noto Sans JP",sans-serif;background:#0f0e12;color:#f2f2f2;border-radius:14px;width:320px;box-sizing:border-box;padding:0 var(--pad) 18px;position:relative;user-select:none;overflow:hidden}
+.kw *{box-sizing:border-box}
+.kw .cap{font-size:10px;line-height:10px;letter-spacing:.12em;color:#77767e;text-transform:uppercase}
+.kw .ib{cursor:pointer;width:20px;height:20px;display:flex;align-items:center;justify-content:center;border-radius:5px;opacity:.5;transition:opacity .15s,background .15s}
+.kw .ib:hover{opacity:1;background:rgba(0,0,0,.3)}
+.kw .tools{position:absolute;top:3px;right:5px;z-index:2;display:flex;gap:0;opacity:0;transition:opacity .15s}
+.kw .tools .ib{width:18px;height:18px}
+.kw .mini .tools{position:static}
+.kw:hover .tools{opacity:1}
+
+.kw .hero{position:relative;margin:0 calc(-1*var(--pad));padding:16px var(--pad);display:grid;grid-template-columns:1fr auto;align-items:center;column-gap:12px}
+.kw .hero .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16);transition:width .6s,background .2s}
+.kw.paused .hero .fill{background:rgba(255,90,46,.07)}
+.kw .hero>*:not(.fill){position:relative}
+.kw .head{display:flex;align-items:center;gap:8px;height:10px}
+.kw .head .cap{flex:1}
+.kw .main{margin-top:12px}
+.kw .num{display:flex;align-items:flex-end;gap:6px}
+.kw .unit{font-size:12px;line-height:12px;color:#77767e;margin-bottom:-1px}
+.kw .play{cursor:pointer;width:44px;height:44px;border-radius:50%;background:rgba(0,0,0,.32);display:flex;align-items:center;justify-content:center;flex:none;transition:background .15s}
+.kw .play:hover{background:rgba(0,0,0,.5)}
+.kw.paused .play{background:var(--acc)}
+
+.kw .list{position:relative;margin-top:8px}
+.kw .row{display:flex;align-items:center;gap:12px;height:32px;border-radius:8px;transition:opacity .2s,background .15s}
+.kw .row .ic{display:flex;width:12px;flex:none}
+.kw .row .nm{flex:1;min-width:0;font-size:12.5px;color:#c9c8ce;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .row .n{font-size:10px;color:#5f5e66;margin-left:6px}
+.kw .row .t{font-size:12.5px;color:#8a8990;font-variant-numeric:tabular-nums}
+.kw .grip{width:16px;height:32px;margin-left:-4px;display:flex;align-items:center;justify-content:flex-end;cursor:grab;opacity:.22;transition:opacity .15s;touch-action:none}
+.kw .row:hover .grip{opacity:.5}
+.kw .row .grip:hover{opacity:1}
+.kw .row.lift{background:#1a191e;position:relative;z-index:1}
+.kw .row.lift .grip{opacity:1}
+.kw.paused .row{opacity:.3}
+.kw.dragging,.kw.dragging *{cursor:grabbing!important}
+.kw .more{height:24px;display:flex;align-items:center;padding-left:24px}
+
+.kw .perf{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:12px}
+.kw .perf .top{display:flex;justify-content:space-between;align-items:baseline}
+.kw .perf .v{font-size:11px;color:#a9a8ae;font-variant-numeric:tabular-nums}
+.kw .bar{height:3px;border-radius:2px;background:#26252b;overflow:hidden;margin-top:6px}
+.kw .bar i{display:block;height:100%;background:#8a8990}
+
+.kw .mini{position:relative;display:flex;align-items:center;gap:12px;height:48px;margin:0 calc(-1*var(--pad));padding:0 var(--pad)}
+.kw .mini>*:not(.fill){position:relative}
+.kw .mini .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16)}
+.kw.paused .mini .fill{background:rgba(255,90,46,.07)}
+.kw .set{display:flex;justify-content:space-between;align-items:center;height:44px;font-size:13px;color:#bdbdbd}
+.kw input[type=range]{width:128px;accent-color:var(--acc);margin:0}
+
+/* A: lanes */
+.kw .lanes{position:relative;margin:0 calc(-1*var(--pad));padding:12px 0}
+.kw .lane{position:relative;display:flex;align-items:center;gap:10px;height:44px;padding:0 84px 0 var(--pad)}
+.kw .lane>*:not(.fill){position:relative}
+.kw .lane .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16)}
+.kw .lane .cap{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .lanes .play{position:absolute;right:var(--pad);top:50%;transform:translateY(-50%)}
+/* B: lit row */
+.kw .row.lit{margin:0 calc(-1*var(--pad));padding:0 var(--pad);border-radius:0;position:relative;height:36px}
+.kw .row.lit>*:not(.fill){position:relative}
+.kw .row.lit .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.10)}
+.kw .row.lit .nm{color:#f2f2f2}
+.kw .row.lit .t{color:var(--acc)}
+/* C: second line in the hero */
+.kw .second{grid-column:1/-1;margin-top:14px;display:flex;align-items:center;gap:8px;height:10px}
+.kw .second .cap{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .second .tt{font-size:11px;color:#a9a8ae;font-variant-numeric:tabular-nums}
+.kw .second-line{grid-column:1/-1;height:2px;background:#26252b;margin-top:8px;border-radius:1px;overflow:hidden}
+.kw .second-line i{display:block;height:100%;background:var(--acc)}
+
+.kw .gpu+.gpu{border-top:1px solid #1f1e24}
+.kw .others{grid-column:1/-1;margin-top:14px;display:flex;flex-direction:column;gap:10px}
+.kw .other{display:grid;grid-template-columns:auto 1fr auto;column-gap:8px;align-items:center;row-gap:6px}
+.kw .other .cap{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .other .tt{font-size:11px;color:#a9a8ae;font-variant-numeric:tabular-nums}
+.kw .other .ln{grid-column:1/-1;height:2px;background:rgba(255,255,255,.06);border-radius:1px;overflow:hidden}
+.kw .other .ln i{display:block;height:100%;background:var(--acc);opacity:.8}
+.kw .pc{color:#5f5e66}
+
+.kw .lanes{position:relative;margin:0 calc(-1*var(--pad));padding:10px 0}
+.kw .lane{position:relative;display:flex;align-items:center;gap:10px;height:52px;padding:0 84px 0 var(--pad)}
+.kw .lane>*:not(.fill){position:relative}
+.kw .lane .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16)}
+.kw .lane .cap{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .lanes .play{position:absolute;right:var(--pad);top:50%;transform:translateY(-50%)}
+.kw .lanes+.lanes{border-top:1px solid #1f1e24}
+.kw .pcname{position:absolute;right:var(--pad);top:50%;transform:translateY(-50%);width:44px;text-align:center}
+
+.kw .bar0{display:flex;align-items:center;gap:10px;height:32px;margin:0 calc(-1*var(--pad));padding:0 12px 0 var(--pad)}
+.kw .bar0 .sum{flex:1;display:flex;align-items:center;gap:14px;min-width:0}
+.kw .bar0 .sum .k{color:#5f5e66}
+.kw .bar0 .sum .cap b{font-weight:400;color:#c9c8ce;margin-left:6px}
+.kw .bar0 .tl{display:flex;gap:2px}
+.kw .bar0 .tl .ib{width:22px;height:22px;opacity:.6}
+.kw .bar0 .tl .ib:hover{opacity:1;background:rgba(255,255,255,.06)}
+.kw .lanes{padding:0}
+.kw .lanes:last-of-type{}
+.kw.folded{padding-bottom:0}
+.kw .ft{display:flex;align-items:center;gap:8px}
+.kw .ft .num .unit{font-size:10px}
+
+.kw .lane{padding:0 var(--pad)}
+.kw .lane .nmw{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px}
+.kw .lane .nmw .cap{flex:0 1 auto}
+.kw .lane .tag{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#5f5e66;flex:none}
+.kw .lanes+.lanes{border-top:0}
+.kw.paused .bar0 .tl .ib.pz{opacity:1}
+.kw .bar0{position:relative}.kw .bar0>*:not(.hfill){position:relative}
+.kw .bar0 .hfill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16)}
+.kw.paused .lane{opacity:.45}
+.kw .bar0 .sum .st{color:var(--acc)}
+</style></head><body style="flex-wrap:wrap">
+<div class="col"><div class="lbl">走っている作業が3本（1本はサブPC）</div><div class="kw" id="C2"></div></div>
+<div class="col"><div class="lbl">一時停止中</div><div class="kw paused" id="P"></div></div>
+<div class="col"><div class="lbl">畳んだとき</div><div class="kw folded" id="D"></div></div>
+<script>
+const $=id=>document.getElementById(id);
+const NS='http://www.w3.org/2000/svg';
+const W='#f2f2f2',G='#5f5e66',ACC='#ff5a2e';
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const svg=(w,h)=>{const s=document.createElementNS(NS,'svg');s.setAttribute('width',w);s.setAttribute('height',h);s.setAttribute('viewBox',`0 0 ${w} ${h}`);return s};
+const put=(id,node)=>{$(id).replaceChildren(node)};
+
+// 5x7 dot digits
+const FONT={'0':['01110','10001','10011','10101','11001','10001','01110'],'1':['00100','01100','00100','00100','00100','00100','01110'],
+'2':['01110','10001','00001','00010','00100','01000','11111'],'3':['11110','00001','00001','01110','00001','00001','11110'],
+'4':['00010','00110','01010','10010','11111','00010','00010'],'5':['11111','10000','11110','00001','00001','10001','01110'],
+'6':['00110','01000','10000','11110','10001','10001','01110'],'7':['11111','00001','00010','00100','01000','01000','01000'],
+'8':['01110','10001','10001','01110','10001','10001','01110'],'9':['01110','10001','10001','01111','00001','00010','01100']};
+function dots(text,pitch,r){const s=svg(([...text].length*6-1)*pitch,7*pitch);let x=0;
+  for(const ch of text){FONT[ch].forEach((row,y)=>[...row].forEach((b,i)=>{if(b==='1'){const c=document.createElementNS(NS,'circle');
+    c.setAttribute('cx',(x+i)*pitch+pitch/2);c.setAttribute('cy',y*pitch+pitch/2);c.setAttribute('r',r);c.setAttribute('fill',W);s.appendChild(c)}}));x+=6}return s}
+
+// 5x5 two-tone pixel icons (2 white, 1 gray). `dx` is an optical nudge in cells.
+const ICON={splat:['20102','01010','10201','01010','20102'],image:['22222','21112','21212','22112','22222'],box:['01110','12221','12221','12221','01110'],
+  brain:['02020','21212','02120','21212','02020'],unknown:['02220','20002','00220','00000','00200'],film:['21212','22222','20002','22222','21212'],
+  pause:['22022','22022','22022','22022','22022','22022','22022'],play:['2000','2200','2220','2222','2220','2200','2000'],gear:['10201','02220','22022','02220','10201'],
+  minus:['00000','00000','22222','00000','00000'],plus:['00200','00200','22222','00200','00200'],back:['00200','02000','22222','02000','00200']};
+const NUDGE={play:.3}; // a triangle looks centred halfway between its box centre and its centroid
+function pix(name,cell,tone2=W,tone1=G){const g=ICON[name],s=svg(g[0].length*cell,g.length*cell);const dx=(NUDGE[name]||0)*cell;
+  ICON[name].forEach((row,y)=>[...row].forEach((b,x)=>{if(b!=='0'){const r=document.createElementNS(NS,'rect');
+    r.setAttribute('x',x*cell+dx);r.setAttribute('y',y*cell);r.setAttribute('width',cell);r.setAttribute('height',cell);
+    r.setAttribute('fill',b==='2'?tone2:tone1);s.appendChild(r)}}));s.style.overflow='visible';return s}
+function grip(){const s=svg(8,12);for(let y=0;y<3;y++)for(let x=0;x<2;x++){const c=document.createElementNS(NS,'circle');
+  c.setAttribute('cx',1.25+x*5.5);c.setAttribute('cy',1.25+y*4.75);c.setAttribute('r',1.25);c.setAttribute('fill',W);s.appendChild(c)}return s}
+
+
+const H=3600,M=60;
+const fmt=s=>s==null?'?':s<H?Math.max(1,Math.round(s/M))+'m':Math.floor(s/H)+'h'+(Math.round(s%H/M)?Math.round(s%H/M)+'m':'');
+const runs=[{icon:'image',name:'ComfyUI 立ち絵',done:4*M,left:12*M},{icon:'film',name:'動画書き出し',done:18*M,left:7*M}];
+const queue=[{icon:'box',name:'Blender 背景',t:110*M},{icon:'brain',name:'LoRA 学習',t:10*H},{icon:'unknown',name:'試し描き',t:null}];
+const perf=[['gpu',88],['vram',64],['cpu',31],['ram',58]];
+function playBtn(){const p=el('div','play');p.append(pix('pause',2.2,W,G));return p}
+function num(sec,pitch,r){const n=el('div','num');const m=Math.round(sec/M);if(m<60)n.append(dots(String(m),pitch,r),el('span','unit','m'));else{n.append(dots(String(Math.floor(m/60)),pitch,r),el('span','unit','h'));if(m%60)n.append(dots(String(m%60).padStart(2,'0'),pitch*.6,r*.6),el('span','unit','m'))}return n}
+function qrow(j){const r=el('div','row');const ic=el('span','ic');ic.append(pix(j.icon,2.4));
+  const gp=el('span','grip');gp.append(grip());r.append(ic,el('span','nm',j.name),el('span','t',fmt(j.t)),gp);return r}
+function tail(card){const list=el('div','list');queue.forEach(j=>list.append(qrow(j)));
+  const p=el('div','perf');for(const [k,v] of perf){const c=el('div');const top=el('div','top');top.append(el('span','cap',k),el('span','v',v));
+  const bar=el('div','bar'),i=el('i');i.style.width=v+'%';bar.append(i);c.append(top,bar);p.append(c)}card.append(list,p)}
+const pct=r=>100*r.done/(r.done+r.left);
+
+
+
+
+// Every running job is the same lane: icon, name (and the PC when it is not this one), time left.
+const SUBC={teal:['#3fc6b4','#1f6259','rgba(63,198,180,.15)']};
+function lanes(jobs,sc='teal'){
+  const ls=el('div','lanes');
+  for(const r of jobs){const l=el('div','lane');const f=el('div','fill');f.style.width=pct(r)+'%';
+    const c=r.pc?SUBC[sc]:[ACC,'#8a3a26'];if(r.pc)f.style.background=c[2];
+    const nw=el('span','nmw');nw.append(el('span','cap',r.name));if(r.pc){const t=el('span','tag',r.pc);t.style.color=c[0];t.style.opacity=.8;nw.append(t)}
+    l.append(f,pix(r.icon,2,c[0],c[1]),nw,num(r.left,3.4,1.35));ls.append(l)}
+  return ls}
+// The header's buttons in round dots, like the digits; the fold chevron turns over.
+const DOTICON={up:['0001000','0010100','0100010','1000001'],down:['1000001','0100010','0010100','0001000'],
+  pause:['101','101','101','101','101'],play:['100','110','111','110','100'],gear:['10101','01110','11011','01110','10101']};
+function dotIcon(name,pitch,color){const g=DOTICON[name],s=svg(g[0].length*pitch,g.length*pitch);g.forEach((row,y)=>[...row].forEach((b,x)=>{
+  if(b==='1'){const c=document.createElementNS(NS,'circle');c.setAttribute('cx',x*pitch+pitch/2);c.setAttribute('cy',y*pitch+pitch/2);c.setAttribute('r',pitch*.36);c.setAttribute('fill',color);s.appendChild(c)}}));return s}
+// The header holds the window's own buttons: pause, settings and fold.
+function header(sumNodes, folded, paused){
+  const b=el('div','bar0');const sm=el('div','sum');sm.append(...sumNodes);
+  const tl=el('div','tl');const p=el('span','ib pz');p.append(dotIcon(paused?'play':'pause',2.6,paused?ACC:'#c9c8ce'));
+  const g=el('span','ib');g.append(dotIcon('gear',2.6,'#c9c8ce'));const f=el('span','ib');f.append(dotIcon(folded?'down':'up',2.2,'#c9c8ce'));
+  tl.append(p,g,f);b.append(sm,tl);return b}
+const kv=(k,v)=>{const c=el('span','cap');c.append(document.createTextNode(k));const b=el('b');b.textContent=v;c.append(b);return c};
+const one=[{icon:'splat',name:'gsplat 学習',done:62*M,left:38*M}];
+const two=[{icon:'image',name:'ComfyUI 立ち絵',done:4*M,left:12*M},{icon:'film',name:'動画書き出し',done:18*M,left:7*M},
+  {icon:'brain',name:'LoRA 学習',done:3*H,left:2*H+10*M,pc:'sub'}];
+{const k=$('C2');k.append(header([kv('run',3),kv('wait',3)]),lanes(two,'teal'));tail(k)}
+{const k=$('P');k.append(header([el('span','cap st','paused'),kv('wait',3)],false,true),lanes(one));tail(k)}
+{const k=$('D');const soon=[...two].sort((a,b)=>a.left-b.left)[0];const ft=el('div','ft');
+ ft.append(pix(soon.icon,2,ACC,'#8a3a26'),num(soon.left,2.4,.95));const h=header([ft,kv('run',3),kv('wait',3)],true);
+ // folded, the soonest lane's fill is drawn in the header, the same width and colour
+ const hf=el('i','hfill');hf.style.width=100*soon.done/(soon.done+soon.left)+'%';h.prepend(hf);k.append(h)}
+</script></body></html>

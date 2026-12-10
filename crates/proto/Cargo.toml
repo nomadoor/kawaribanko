@@ -1,0 +1,12 @@
+[package]
+name = "kawaribanko-proto"
+description = "What the kawaribanko daemon tells its clients (the CLI and the widget)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

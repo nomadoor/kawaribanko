@@ -1,0 +1,19 @@
+[package]
+name = "kwb"
+description = "One GPU, taken in turns: a local queue for the owner and their AI agents"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+kawaribanko-proto = { path = "../proto" }
+serde.workspace = true
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+rusqlite = { version = "0.43", features = ["bundled"] }
+getrandom = "0.3"
+
+[dev-dependencies]
+tempfile = "3"
+libc = "0.2"

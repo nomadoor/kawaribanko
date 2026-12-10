@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>kawaribanko</title><link rel="stylesheet" href="style.css"></head>
+<body>
+<div class="kw" id="kw">
+  <div class="head" data-tauri-drag-region>
+    <i class="hfill" id="hfill" hidden></i>
+    <div class="sum" id="sum"></div>
+    <div class="tl">
+      <span class="ib pz" id="play" role="button" aria-label="一時停止"></span>
+      <span class="ib" id="gear" role="button" aria-label="設定"></span>
+      <span class="ib" id="fold" role="button" aria-label="畳む"></span>
+      <span class="ib" id="shut" role="button" aria-label="しまう" hidden></span>
+    </div>
+  </div>
+  <div id="full">
+    <div class="lanes" id="lanes"></div>
+    <div class="list" id="list"></div>
+    <div class="perf" id="perf"></div>
+  </div>
+  <div class="settings" id="settings" hidden>
+    <div class="sethead" id="setback" role="button" aria-label="戻る"><span class="arrow" id="backicon"></span><span>設定</span></div>
+    <div class="set"><span>背景の透明度</span><input type="range" id="op" min="0" max="100" step="5" value="0" aria-label="背景の透明度"></div>
+    <div class="set"><span>置き方</span><span class="switch on" id="place" role="button">トレイから出す</span></div>
+    <div class="set" id="toprow"><span>いつも手前</span><span class="switch on" id="top" role="button">オン</span></div>
+    <div class="set"><span>ログインで起こす</span><span class="switch" id="auto" role="button">オフ</span></div>
+    <div class="set"><span>並べ方</span><span id="order"></span></div>
+  </div>
+</div>
+<script src="app.js"></script>
+</body></html>

@@ -1,0 +1,91 @@
+html,body{margin:0;background:transparent;overflow:hidden}
+body{display:inline-block}
+/* one spacing step: 4px. card padding 20 */
+.kw{--acc:#ff5a2e;--pad:20px;font-family:Inter,"Segoe UI","Yu Gothic UI","Noto Sans JP",sans-serif;background:rgba(15,14,18,var(--bg,1));color:#f2f2f2;border-radius:14px;width:320px;box-sizing:border-box;padding:0 var(--pad) 18px;position:relative;user-select:none;overflow:hidden}
+.kw *{box-sizing:border-box}
+.kw [hidden]{display:none!important}
+.kw.folded{padding-bottom:0}
+.kw .cap{font-size:10px;line-height:10px;letter-spacing:.12em;color:#77767e;text-transform:uppercase}
+/* stuck to an edge of the screen, the corners on that side are square: no gap at the edge */
+.kw.st-top{border-top-left-radius:0;border-top-right-radius:0}
+.kw.st-bottom{border-bottom-left-radius:0;border-bottom-right-radius:0}
+.kw.st-left{border-top-left-radius:0;border-bottom-left-radius:0}
+.kw.st-right{border-top-right-radius:0;border-bottom-right-radius:0}
+.kw .ib{cursor:pointer;width:22px;height:22px;display:flex;align-items:center;justify-content:center;border-radius:5px;opacity:.6;transition:opacity .15s,background .15s}
+.kw .ib:hover{opacity:1;background:rgba(255,255,255,.06)}
+.kw .ib svg{pointer-events:none}
+
+/* header: holds the rounded corners; counts on the left, the window's buttons on the right */
+.kw .head{display:flex;align-items:center;gap:10px;height:32px;margin:0 calc(-1*var(--pad));padding:0 12px 0 var(--pad)}
+.kw .head .sum{flex:1;display:flex;align-items:center;gap:14px;min-width:0;pointer-events:none}
+.kw .head .sum .cap b{font-weight:400;color:#c9c8ce;margin-left:6px}
+.kw .head .sum .st{color:var(--acc)}
+.kw .head .tl{display:flex;gap:2px}
+/* folded: the soonest lane's fill, drawn in the header */
+.kw .head{position:relative}
+.kw .head>*:not(.hfill){position:relative}
+.kw .head .hfill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16);pointer-events:none}
+.kw .head .hfill.sub{background:rgba(63,198,180,.15)}
+.kw .head .hfill[hidden]{display:none}
+.kw.paused .head .hfill{opacity:.45}
+.kw .why{display:flex;align-items:center;gap:8px;min-width:0}
+.kw .why .cap{color:#c9c8ce;letter-spacing:.06em;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw.paused .head .pz{opacity:1}
+.kw .ft{display:flex;align-items:center;gap:8px}
+.kw .ft .unit{font-size:10px}
+
+/* lanes: one per running job, edge to edge, no gaps */
+.kw .lanes{margin:0 calc(-1*var(--pad))}
+.kw .lane{position:relative;display:flex;align-items:center;gap:10px;height:52px;padding:0 var(--pad)}
+.kw .lane>*:not(.fill){position:relative}
+.kw .lane .fill{position:absolute;left:0;top:0;bottom:0;background:rgba(255,90,46,.16);transition:width .6s}
+.kw .lane.sub .fill{background:rgba(63,198,180,.15)}
+.kw .lane .nmw{flex:1;min-width:0;display:flex;align-items:baseline;gap:8px}
+.kw .lane .nmw .cap{flex:0 1 auto;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .lane .tag{font-size:9px;letter-spacing:.12em;text-transform:uppercase;color:#3fc6b4;opacity:.8;flex:none}
+.kw .lane.idle{height:44px}
+.kw .lane .fill,.kw .lane>*{pointer-events:none}
+.kw.paused .lane{opacity:.45}
+.kw .num{display:flex;align-items:flex-end;gap:5px}
+.kw .unit{font-size:12px;line-height:12px;color:#77767e;margin-bottom:-1px}
+
+/* the queue */
+.kw .list{position:relative;margin-top:8px}
+.kw .row{display:flex;align-items:center;gap:12px;height:32px;border-radius:8px;transition:opacity .2s,background .15s}
+.kw .row .ic{display:flex;width:12px;flex:none}
+.kw .row .nm{flex:1;min-width:0;font-size:12.5px;color:#c9c8ce;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.kw .row .n{font-size:10px;color:#5f5e66;margin-left:6px}
+.kw .row .t{font-size:12.5px;color:#8a8990;font-variant-numeric:tabular-nums}
+.kw .grip{width:16px;height:32px;margin-left:-4px;display:flex;align-items:center;justify-content:flex-end;cursor:grab;opacity:.22;transition:opacity .15s;touch-action:none}
+.kw .row:hover .grip{opacity:.5}
+.kw .row .grip:hover{opacity:1}
+.kw .row.lift{background:#1a191e;position:relative;z-index:1}
+.kw .row.lift .grip{opacity:1}
+.kw.paused .row{opacity:.3}
+.kw.dragging,.kw.dragging *{cursor:grabbing!important}
+.kw .more{height:24px;display:flex;align-items:center;padding-left:24px}
+
+/* this PC */
+.kw .perf{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-top:12px}
+.kw .perf .top{display:flex;justify-content:space-between;align-items:baseline}
+.kw .perf .v{font-size:11px;color:#a9a8ae;font-variant-numeric:tabular-nums}
+.kw .bar{height:3px;border-radius:2px;background:#26252b;overflow:hidden;margin-top:6px}
+.kw .bar i{display:block;height:100%;background:#8a8990}
+.kw .bar i.hot{background:var(--acc)}
+
+/* settings */
+.kw .settings{padding-top:4px}
+/* the way back sits first, where the eye starts */
+.kw .sethead{display:flex;align-items:center;gap:10px;height:36px;margin:0 -6px;padding:0 6px;border-radius:5px;cursor:pointer;font-size:13px;color:#f2f2f2}
+.kw .sethead:hover{background:rgba(255,255,255,.06)}
+.kw .sethead .arrow{display:flex;opacity:.75}
+.kw .sethead svg{pointer-events:none}
+.kw .set{display:flex;justify-content:space-between;align-items:center;height:40px;font-size:13px;color:#bdbdbd}
+/* the slider drawn like the perf bars: a thin track and a round dot, no box around it */
+.kw input[type=range]{-webkit-appearance:none;appearance:none;width:128px;height:16px;margin:0;background:transparent;border:0;outline:none;cursor:pointer}
+.kw input[type=range]::-webkit-slider-runnable-track{height:3px;border-radius:2px;background:#26252b;border:0}
+.kw input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:10px;height:10px;margin-top:-3.5px;border-radius:50%;background:var(--acc);border:0}
+.kw .act{cursor:pointer;color:var(--acc)}
+.kw .act:hover{text-decoration:underline}
+.kw .switch{cursor:pointer;color:#77767e}
+.kw .switch.on{color:var(--acc)}
