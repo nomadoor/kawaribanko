@@ -131,6 +131,8 @@ Windowsのデスクトップに置く小さな窓。走っている作業を一�
 
 Alt+F4 では窓を隠すだけで、窓口とのつながりは残る。二つ目を起こすと、一つ目の窓が出る。
 
+窓は起動、終了、panic を `%LOCALAPPDATA%\kawaribanko\widget.log` に書く。画面を持たない作りなので、落ちた理由はここにしか残らない。終了を書かずに消えたときは、次の起動でそう書く。256KB を超えると `widget.old.log` に移す。
+
 窓は `wsl.exe -e sh -lc "exec kwb feed"` を一本走らせ、その標準入出力の JSON 行でデーモンと話す。なので WSL 側に `kwb` を入れておく。TCP の窓口も秘密の写しも使わない。CPU と RAM は窓が Windows 側で読む。
 
 ビルドは Windows の cargo で（Rust 1.95 以上、WebView2）。WSL の `kwb` を入れ替えたら、動いているデーモンも `kwb daemon` を止めて起こし直す（古いデーモンは束での移動を受けない）。
