@@ -719,7 +719,6 @@ fn fit(width: f64, height: f64, window: WebviewWindow) -> Result<(), String> {
 
 fn main() {
     record::catch_panics();
-    record::started();
     end_children_with_us();
     tauri::Builder::default()
         // A second start shows the window of the first, instead of a second tray and feed.
@@ -772,6 +771,9 @@ fn main() {
             }
         })
         .setup(|app| {
+            // Here, not first thing: a second start ends inside the single-instance plugin, and
+            // must not write a start (and a "vanished" line) over the running one.
+            record::started();
             make_tray(app)?;
             if let Some(w) = app.get_webview_window("main") {
                 snap::magnet(&w);

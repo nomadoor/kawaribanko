@@ -171,10 +171,11 @@ if (typeof document !== 'undefined') {
   const SHOW = 4;
   let status = null, error = null, pc = { cpu: null, ram: null }, all = [], view = 'full', dragging = false, waitingRedraw = false;
 
-  // Time left in dots: minutes, or hours and smaller minutes past an hour.
+  // Time left in dots: seconds under a minute, then minutes, or hours and smaller minutes past an hour.
   function timeDots(seconds, pitch, r) {
     const n = el('div', 'num'), unit = t => el('span', 'unit', t);
     if (seconds == null) { n.append(dots('?', pitch, r)); return n }
+    if (seconds < M - .5) { n.append(dots(String(Math.max(1, Math.round(seconds))), pitch, r), unit('s')); return n }
     const m = Math.max(1, Math.round(seconds / M));
     if (m < 60) n.append(dots(String(m), pitch, r), unit('m'));
     else {
