@@ -690,6 +690,23 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(cli.wait(timeout=10), 130)
 
 
+    def test_a_first_run_gets_its_time_left_from_the_progress_it_prints(self):
+        # No earlier run of this kind: the time left comes from the pace of its own "n/m".
+        j = self.d.submit(["sh", "-c", 'echo loading; sleep 0.5; for i in 1 2 3 4 5 6 7 8 9 10; do echo "step $i/10"; sleep 0.4; done'],
+                          key="never-seen")
+
+        def running():
+            r = [x for x in self.d.get("/status")["running"] if x["id"] == j]
+            return r[0] if r else None
+
+        until(lambda: running() is not None)
+        self.assertIsNone(running()["remaining"])  # loading, nothing to go by yet
+        until(lambda: (running() or {}).get("remaining") is not None, timeout=5)
+        left = running()["remaining"]
+        self.assertGreater(left, 0.5)
+        self.assertLess(left, 5.0)
+
+
 class QuietDoorsTest(unittest.TestCase):
     def test_no_tcp_door_unless_asked_and_a_hung_gpu_reads_as_unmeasurable(self):
         with tempfile.TemporaryDirectory() as tmp:

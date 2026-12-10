@@ -30,7 +30,7 @@ use kawaribanko_proto::{
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
-use crate::estimate::{estimate, remaining, written_after_steps, written_left};
+use crate::estimate::{estimate, left_at_pace, remaining, written_after_steps, written_fraction, written_left};
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
@@ -360,6 +360,9 @@ pub struct Core {
     /// For each running job, the last progress line in its log and when it was first seen there:
     /// the time left counts down from then. The log's own time moves with every later line.
     progress_seen: std::cell::RefCell<HashMap<i64, (String, f64)>>,
+    /// Per running job, the first progress its log showed as (fraction, when written), to time
+    /// the pace from. A fraction that goes back (a new bar) starts over.
+    progress_from: std::cell::RefCell<HashMap<i64, (f64, f64)>>,
 }
 
 type Ordered = (Vec<i64>, HashMap<i64, Job>, HashMap<i64, Estimate>);
@@ -381,6 +384,7 @@ impl Core {
             exit_codes: HashMap::new(),
             empty_scans: HashMap::new(),
             progress_seen: Default::default(),
+            progress_from: Default::default(),
             sample: None,
             fed: 0,
             last_end: f64::NEG_INFINITY,
@@ -1019,7 +1023,8 @@ impl Core {
             let durations: Vec<f64> = self.history(job.key.as_deref())?.into_iter().map(|(d, _)| d).collect();
             // The steps the job itself reports win over the earlier runs: they know this run. What
             // comes after the steps (decoding, saving) is taken from the last run of this kind.
-            let left = match job.log.as_deref().and_then(log_tail).and_then(|(tail, _)| written_left(&tail)) {
+            let tail = job.log.as_deref().and_then(log_tail);
+            let left = match tail.as_ref().and_then(|(tail, _)| written_left(tail)) {
                 Some((line, steps_left)) => {
                     let mut seen = self.progress_seen.borrow_mut();
                     let since = match seen.get(&job.id) {
@@ -1032,7 +1037,19 @@ impl Core {
                     let after = self.after_steps(job.key.as_deref()).unwrap_or(0.0);
                     Some((steps_left + after - (now - since)).max(0.0))
                 }
-                None => remaining(e.seconds, elapsed, &durations),
+                // Any other progress the job shows, timed as it moves; else the earlier runs.
+                None => tail
+                    .as_ref()
+                    .and_then(|(tail, written)| Some((written_fraction(tail)?, *written)))
+                    .and_then(|(fraction, written)| {
+                        let mut from = self.progress_from.borrow_mut();
+                        let first = from.entry(job.id).or_insert((fraction, written));
+                        if fraction < first.0 {
+                            *first = (fraction, written);
+                        }
+                        Some((left_at_pace(*first, (fraction, written))? - (now - written)).max(0.0))
+                    })
+                    .or_else(|| remaining(e.seconds, elapsed, &durations)),
             };
             ahead = match (ahead, left) {
                 (Some(a), Some(l)) => Some(a.max(l)),
@@ -1041,6 +1058,7 @@ impl Core {
             running.push(RunningJob { job: Self::view(&job, e), elapsed, remaining: left });
         }
         self.progress_seen.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
+        self.progress_from.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
         ahead = ahead.filter(|a| a.is_finite());
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is
@@ -1161,16 +1179,33 @@ impl Daemon {
         }
     }
 
-    /// nvidia-smi on its own thread: when it hangs (a driver stuck after sleep), the watching of
-    /// jobs goes on and the GPU reads as unmeasurable instead of stale.
+    /// nvidia-smi on its own thread, one kept running: when it hangs (a driver stuck after
+    /// sleep), the watching of jobs goes on and the GPU reads as unmeasurable instead of stale,
+    /// and a new one is started. With a fake GPU, a file is read each tick.
     fn sample_loop(&self) {
+        let tick = Duration::from_secs_f64(self.tick);
         let mut number = 0;
-        loop {
-            let began = mono();
-            let sample = read_sample();
+        let mut put = |sample: Option<Sample>, began: f64| {
             number += 1;
-            *locked(&self.latest) = Reading { number, sample, began, finished: mono() };
-            std::thread::sleep(Duration::from_secs_f64(self.tick));
+            let finished = mono();
+            *locked(&self.latest) = Reading { number, sample, began, finished };
+            finished
+        };
+        loop {
+            match crate::gpu::SampleStream::start(tick) {
+                Some(stream) => {
+                    // A reading was taken somewhere since the one before it arrived.
+                    let mut began = mono();
+                    while let Some(sample) = stream.next(tick * 5 + Duration::from_secs(5)) {
+                        began = put(sample, began);
+                    }
+                }
+                None => {
+                    let began = mono();
+                    put(read_sample(), began);
+                }
+            }
+            std::thread::sleep(tick);
         }
     }
 
