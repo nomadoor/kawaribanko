@@ -2,8 +2,10 @@
 //! `kwb __comfy WORKFLOW --host H --port N`, which runs here in its turn.
 //!
 //! ComfyUI is a server that is always up, so the GPU work is not a process kwb could start and
-//! wait for. Here the job is: send the workflow, wait until this prompt (and only this one) has
-//! finished, then unload the models with `/free` so the next job finds the VRAM empty.
+//! wait for. Here the job is: send the workflow and wait until this prompt (and only this one)
+//! has finished. The models stay loaded, so the next generation on the same ComfyUI starts at
+//! once. The ComfyUI is a holder (see `daemon::Core::holders`): before any other job starts,
+//! `kwb __comfy-free` unloads them with `/free`.
 //!
 //! - The port and a mark are written to the log before sending. When the answer to the send is
 //!   lost, the prompt is looked for by its mark, never sent again: a second send would run the
@@ -253,7 +255,6 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     };
     println!("kawaribanko: prompt_id {id}");
     let code = watch(&comfy, &id);
-    free_if_alone(&comfy);
     // Decoding, saving and unloading come after the steps; the next run of this workflow adds
     // this much to the time its steps leave (the daemon reads it from this log).
     if code == 0 {
@@ -374,6 +375,26 @@ fn stop(comfy: &Comfy, id: &str) {
         std::thread::sleep(Duration::from_millis(500));
     }
     eprintln!("kawaribanko: 30秒たっても {id} がキューに残っている");
+}
+
+/// `kwb __comfy-free --host H --port N`: the release command of a ComfyUI holder.
+pub fn free_main(args: &[std::ffi::OsString]) -> i32 {
+    let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+    let (mut host, mut port) = ("127.0.0.1".to_string(), None);
+    let mut it = args.iter();
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--host" => host = it.next().cloned().unwrap_or_default(),
+            "--port" => port = it.next().and_then(|p| p.parse::<u16>().ok()),
+            _ => port = None,
+        }
+    }
+    let Some(port) = port else {
+        eprintln!("usage: kwb __comfy-free --host HOST --port PORT");
+        return 2;
+    };
+    free_if_alone(&Comfy { host, port });
+    0
 }
 
 /// Unloads the models when nothing else runs or waits on this port, and waits a little for the

@@ -31,6 +31,7 @@ fn main() {
     let code = match args.get(1).and_then(|a| a.to_str()) {
         Some("__shim") => shim::main(&args[2..]),
         Some("__comfy") => comfy::main(&args[2..]),
+        Some("__comfy-free") => comfy::free_main(&args[2..]),
         Some("hook") => hook::main(),
         Some("line") => line::main(),
         _ => cli::main(args),

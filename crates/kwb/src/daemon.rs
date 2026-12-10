@@ -14,7 +14,7 @@
 //! carry the secret from `<home>/token`, which only the owner can read, and must not come from a
 //! browser.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -30,7 +30,7 @@ use kawaribanko_proto::{
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
-use crate::estimate::{estimate, remaining, written_after_steps, written_left};
+use crate::estimate::{estimate, remaining, written_after_steps, written_fraction, written_left, Pace};
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
@@ -360,6 +360,8 @@ pub struct Core {
     /// For each running job, the last progress line in its log and when it was first seen there:
     /// the time left counts down from then. The log's own time moves with every later line.
     progress_seen: std::cell::RefCell<HashMap<i64, (String, f64)>>,
+    /// Per running job, the pace of the progress its log shows.
+    progress_pace: std::cell::RefCell<HashMap<i64, Pace>>,
 }
 
 type Ordered = (Vec<i64>, HashMap<i64, Job>, HashMap<i64, Estimate>);
@@ -381,6 +383,7 @@ impl Core {
             exit_codes: HashMap::new(),
             empty_scans: HashMap::new(),
             progress_seen: Default::default(),
+            progress_pace: Default::default(),
             sample: None,
             fed: 0,
             last_end: f64::NEG_INFINITY,
@@ -409,6 +412,10 @@ impl Core {
         let label = opt_str(body, "label")?;
         let key = opt_str(body, "key")?;
         let session = opt_str(body, "session")?;
+        let uses = opt_str(body, "uses")?.filter(|u| !u.is_empty());
+        if let Some(u) = uses {
+            holder_name(u)?;
+        }
         let submit_id = opt_str(body, "submit_id")?.filter(|s| !s.is_empty());
         let texts = cmd
             .iter()
@@ -442,7 +449,7 @@ impl Core {
         let id = self.store.tx(|s| {
             s.exec(
                 "INSERT INTO jobs(submit_id, token, label, key, cmd, cwd, env, session, light, after, eta_declared,
-                 state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
+                 uses, state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
                 params![
                     submit_id,
                     random_hex(16),
@@ -455,6 +462,7 @@ impl Core {
                     light as i64,
                     after,
                     eta,
+                    uses,
                     now()
                 ],
             )?;
@@ -587,6 +595,20 @@ impl Core {
             env.extend(o.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))));
         }
         env.push((JOB_ENV.into(), job.token.clone()));
+        // Whatever holds the GPU loaded and idle is let go first, unless this job or one already
+        // running (a light one beside it) works through it.
+        let mut used: Vec<String> = self
+            .store
+            .jobs("WHERE state IN ('starting','running') AND uses IS NOT NULL", [])?
+            .into_iter()
+            .filter_map(|j| j.uses)
+            .collect();
+        used.extend(job.uses.clone());
+        let release: Vec<(String, Vec<String>)> =
+            self.holders()?.into_iter().filter(|(name, _)| !used.contains(name)).collect();
+        if !release.is_empty() {
+            env.push((crate::shim::RELEASE_ENV.into(), json!(release).to_string()));
+        }
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
@@ -943,6 +965,33 @@ impl Core {
         Ok(())
     }
 
+    // --- holders -------------------------------------------------------------------------------
+
+    /// Things that keep the GPU loaded while idle (a ComfyUI with its models, a model server),
+    /// each with the command that lets go. Before a job starts, every holder it does not work
+    /// through is let go, so it finds the VRAM free; a job through the same holder keeps it loaded.
+    pub fn holders(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        Ok(self.store.meta("holders")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    /// Adds or replaces a holder, or takes it away when `release` is null.
+    pub fn set_holder(&mut self, body: &Map<String, Value>) -> Result<()> {
+        let name = holder_name(opt_str(body, "name")?.unwrap_or(""))?.to_string();
+        let mut all = self.holders()?;
+        match body.get("release") {
+            None | Some(Value::Null) => {
+                all.remove(&name);
+            }
+            Some(Value::Array(a))
+                if !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.contains('\0'))) =>
+            {
+                all.insert(name, a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+            }
+            Some(_) => return bad("release must be a non-empty list of strings, or null"),
+        }
+        Ok(self.store.set_meta("holders", &json!(all))?)
+    }
+
     pub fn set_hold(&mut self, on: bool) -> Result<()> {
         self.store.tx(|s| {
             s.set_meta("hold", &json!(on))?;
@@ -981,7 +1030,8 @@ impl Core {
             let durations: Vec<f64> = self.history(job.key.as_deref())?.into_iter().map(|(d, _)| d).collect();
             // The steps the job itself reports win over the earlier runs: they know this run. What
             // comes after the steps (decoding, saving) is taken from the last run of this kind.
-            let left = match job.log.as_deref().and_then(log_tail).and_then(|(tail, _)| written_left(&tail)) {
+            let tail = job.log.as_deref().and_then(log_tail);
+            let left = match tail.as_ref().and_then(|(tail, _)| written_left(tail)) {
                 Some((line, steps_left)) => {
                     let mut seen = self.progress_seen.borrow_mut();
                     let since = match seen.get(&job.id) {
@@ -994,7 +1044,17 @@ impl Core {
                     let after = self.after_steps(job.key.as_deref()).unwrap_or(0.0);
                     Some((steps_left + after - (now - since)).max(0.0))
                 }
-                None => remaining(e.seconds, elapsed, &durations),
+                // Any other progress the job shows, timed as it moves; else the earlier runs.
+                None => tail
+                    .as_ref()
+                    .and_then(|(tail, written)| Some((written_fraction(tail)?, *written)))
+                    .and_then(|(fraction, written)| {
+                        let mut paces = self.progress_pace.borrow_mut();
+                        let pace = paces.entry(job.id).or_insert_with(|| Pace::new(fraction, written));
+                        pace.see(fraction, written);
+                        pace.left(now)
+                    })
+                    .or_else(|| remaining(e.seconds, elapsed, &durations)),
             };
             ahead = match (ahead, left) {
                 (Some(a), Some(l)) => Some(a.max(l)),
@@ -1003,6 +1063,7 @@ impl Core {
             running.push(RunningJob { job: Self::view(&job, e), elapsed, remaining: left });
         }
         self.progress_seen.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
+        self.progress_pace.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
         ahead = ahead.filter(|a| a.is_finite());
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is
@@ -1123,16 +1184,33 @@ impl Daemon {
         }
     }
 
-    /// nvidia-smi on its own thread: when it hangs (a driver stuck after sleep), the watching of
-    /// jobs goes on and the GPU reads as unmeasurable instead of stale.
+    /// nvidia-smi on its own thread, one kept running: when it hangs (a driver stuck after
+    /// sleep), the watching of jobs goes on and the GPU reads as unmeasurable instead of stale,
+    /// and a new one is started. With a fake GPU, a file is read each tick.
     fn sample_loop(&self) {
+        let tick = Duration::from_secs_f64(self.tick);
         let mut number = 0;
-        loop {
-            let began = mono();
-            let sample = read_sample();
+        let mut put = |sample: Option<Sample>, began: f64| {
             number += 1;
-            *locked(&self.latest) = Reading { number, sample, began, finished: mono() };
-            std::thread::sleep(Duration::from_secs_f64(self.tick));
+            let finished = mono();
+            *locked(&self.latest) = Reading { number, sample, began, finished };
+            finished
+        };
+        loop {
+            match crate::gpu::SampleStream::start(tick) {
+                Some(stream) => {
+                    // A reading was taken somewhere since the one before it arrived.
+                    let mut began = mono();
+                    while let Some(sample) = stream.next(tick * 5 + Duration::from_secs(5)) {
+                        began = put(sample, began);
+                    }
+                }
+                None => {
+                    let began = mono();
+                    put(read_sample(), began);
+                }
+            }
+            std::thread::sleep(tick);
         }
     }
 
@@ -1205,6 +1283,7 @@ impl Daemon {
             "GET" => match parts.as_slice() {
                 ["status"] => answer(locked(&self.core).status().map(|s| json!(s))),
                 ["users"] => answer(self.users().map(|u| json!(u))),
+                ["holders"] => answer(locked(&self.core).holders().map(|h| json!(h))),
                 ["jobs", n] if number(n).is_some() => match locked(&self.core).job(number(n).unwrap()) {
                     Ok(Some(j)) => (200, json!(j)),
                     Ok(None) => (404, json!({"error": "no such job"})),
@@ -1241,6 +1320,9 @@ impl Daemon {
                         );
                         answer(r.map(|r| json!({"ok": r == "cancelled" || r == "stopping", "result": r})))
                     }
+                    // A holder is a command the daemon runs, so it comes only through the socket.
+                    ["holders"] if !allow_submit => (403, json!({"error": "holders are set through the CLI's socket"})),
+                    ["holders"] => answer(locked(&self.core).set_holder(&body).map(|_| json!({"ok": true}))),
                     ["hold"] => answer(locked(&self.core).set_hold(true).map(|_| json!({"ok": true}))),
                     ["release"] => answer(locked(&self.core).set_hold(false).map(|_| json!({"ok": true}))),
                     ["move"] => answer(locked(&self.core).move_job(&body).map(|ok| json!({"ok": ok}))),
@@ -1251,6 +1333,14 @@ impl Daemon {
             _ => (404, json!({"error": "not found"})),
         }
     }
+}
+
+/// A holder's name: what `--uses` gives and `kwb holder` lists.
+fn holder_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return bad("a holder's name is 1 to 80 characters, none of them control characters");
+    }
+    Ok(name)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {

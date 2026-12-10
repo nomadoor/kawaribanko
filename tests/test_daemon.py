@@ -690,6 +690,23 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(cli.wait(timeout=10), 130)
 
 
+    def test_a_first_run_gets_its_time_left_from_the_progress_it_prints(self):
+        # No earlier run of this kind: the time left comes from the pace of its own "n/m".
+        j = self.d.submit(["sh", "-c", 'echo loading; sleep 0.5; for i in 1 2 3 4 5 6 7 8 9 10; do echo "step $i/10"; sleep 0.4; done'],
+                          key="never-seen")
+
+        def running():
+            r = [x for x in self.d.get("/status")["running"] if x["id"] == j]
+            return r[0] if r else None
+
+        until(lambda: running() is not None)
+        self.assertIsNone(running()["remaining"])  # loading, nothing to go by yet
+        until(lambda: (running() or {}).get("remaining") is not None, timeout=5)
+        left = running()["remaining"]
+        self.assertGreater(left, 0.5)
+        self.assertLess(left, 5.0)
+
+
 class QuietDoorsTest(unittest.TestCase):
     def test_no_tcp_door_unless_asked_and_a_hung_gpu_reads_as_unmeasurable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,7 +884,8 @@ class FakeComfy:
 
 
 class ComfyTest(unittest.TestCase):
-    """`kwb comfy`: one generation, sent once, watched until it is over, then the models down."""
+    """`kwb comfy`: one generation, sent once, watched until it is over. The models stay loaded
+    until a job that does not go through that ComfyUI is about to start."""
     tearDown, state, kwb = DaemonTest.tearDown, DaemonTest.state, DaemonTest.kwb
 
     def setUp(self):
@@ -878,7 +896,7 @@ class ComfyTest(unittest.TestCase):
     def comfy(self, fake, *args, timeout=30):
         return self.kwb("comfy", str(self.wf), "--port", str(fake.port), *args, timeout=timeout)
 
-    def test_a_generation_is_one_job_and_the_models_are_unloaded_after(self):
+    def test_a_generation_is_one_job_and_the_models_stay_loaded(self):
         self.gpu.write_text("0,9000,24564")
         fake = FakeComfy(self.gpu)
         try:
@@ -888,13 +906,13 @@ class ComfyTest(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             mark = sent[0][2]["extra_data"]["kawaribanko"]
             self.assertTrue(mark.startswith("kawaribanko-"))
-            self.assertEqual(len(fake.posts("/free")), 1)
+            self.assertEqual(fake.posts("/free"), [])
             job = self.d.get("/status")["recent"][0]
             self.assertEqual(job["label"], "ComfyUI 立ち絵")
             log = (self.d.home / "logs" / f"{job['id']}.log").read_text()
             self.assertIn(mark, log.split("prompt_id")[0])  # the mark is written before the send
             self.assertIn("output/a.png", log)
-            self.assertIn("モデルを下ろした", log)
+            self.assertIn(f"ComfyUI 127.0.0.1:{fake.port}", self.d.get("/holders"))
         finally:
             fake.close()
 
@@ -917,11 +935,40 @@ class ComfyTest(unittest.TestCase):
         finally:
             fake.close()
 
-    def test_models_stay_loaded_while_someone_else_waits_on_the_port(self):
+    def run_after(self, fake):
+        """A generation, then a job that does not go through ComfyUI. Returns the job's log."""
+        self.assertEqual(self.comfy(fake).returncode, 0)
+        out = self.kwb("run", "--", "echo", "the render")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        job = self.d.get("/status")["recent"][0]
+        return (self.d.home / "logs" / f"{job['id']}.log").read_text()
+
+    def test_the_models_go_down_before_a_job_that_does_not_use_them(self):
+        self.gpu.write_text("0,9000,24564")
         fake = FakeComfy(self.gpu)
-        fake.others = [[5, "theirs", {}, {}, []]]
+        try:
+            log = self.run_after(fake)
+            self.assertEqual(len(fake.posts("/free")), 1)
+            self.assertLess(log.index("モデルを下ろした"), log.index("the render"))
+        finally:
+            fake.close()
+
+    def test_the_next_generation_on_the_same_comfy_keeps_the_models(self):
+        fake = FakeComfy(self.gpu)
         try:
             self.assertEqual(self.comfy(fake).returncode, 0)
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            self.assertEqual(fake.posts("/free"), [])
+        finally:
+            fake.close()
+
+    def test_models_stay_loaded_while_someone_else_waits_on_the_port(self):
+        fake = FakeComfy(self.gpu)
+        try:
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            fake.others = [[5, "theirs", {}, {}, []]]
+            out = self.kwb("run", "--", "true")
+            self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(fake.posts("/free"), [])
         finally:
             fake.close()
@@ -988,13 +1035,72 @@ class ComfyTest(unittest.TestCase):
         fake.on_free = lambda: fake.others.append([7, "theirs", {}, {}, []])
         try:
             began = time.monotonic()
-            self.assertEqual(self.comfy(fake).returncode, 0)
-            self.assertLess(time.monotonic() - began, 10)
-            job = self.d.get("/status")["recent"][0]
-            log = (self.d.home / "logs" / f"{job['id']}.log").read_text()
+            log = self.run_after(fake)
+            self.assertLess(time.monotonic() - began, 15)
             self.assertIn("ほかの生成が来た", log)
         finally:
             fake.close()
+
+    def test_a_comfy_that_is_gone_does_not_stop_the_next_job(self):
+        fake = FakeComfy(self.gpu)
+        self.assertEqual(self.comfy(fake).returncode, 0)
+        fake.close()
+        out = self.kwb("run", "--", "echo", "still runs")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+
+class HolderTest(unittest.TestCase):
+    """`kwb holder`: anything that keeps the GPU loaded is let go before a job that does not use it."""
+    tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.mark = Path(self.tmp.name) / "released"
+        out = self.kwb("holder", "models", "--", "sh", "-c", f"echo let go >> {self.mark}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def released(self):
+        return self.mark.read_text().count("let go") if self.mark.exists() else 0
+
+    def test_a_job_lets_the_holders_go_first(self):
+        out = self.kwb("run", "--", "sh", "-c", f"cat {self.mark}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("let go", out.stdout)  # done before the command, which read it
+        self.assertIn("models を下ろす", out.stdout)
+
+    def test_a_job_that_uses_the_holder_keeps_it(self):
+        self.assertEqual(self.kwb("run", "--uses", "models", "--", "true").returncode, 0)
+        self.assertEqual(self.released(), 0)
+
+    def test_holders_are_listed_and_taken_away(self):
+        self.assertIn("models\tsh -c", self.kwb("holder").stdout)
+        self.assertEqual(self.kwb("holder", "models", "--remove").returncode, 0)
+        self.assertEqual(self.kwb("run", "--", "true").returncode, 0)
+        self.assertEqual(self.released(), 0)
+
+    def test_a_release_that_fails_or_hangs_does_not_stop_the_job(self):
+        self.kwb("holder", "models", "--", "false")
+        out = self.kwb("run", "--", "echo", "ran")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("ran", out.stdout)
+
+    def test_what_a_release_leaves_behind_does_not_hold_the_job(self):
+        self.kwb("holder", "models", "--", "sh", "-c", "sleep 300 & exit 0")
+        began = time.time()
+        out = self.kwb("run", "--", "echo", "ran")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertLess(time.time() - began, 20)
+
+    def test_a_holder_a_running_light_job_uses_is_kept(self):
+        first = self.d.submit(["sleep", "30"], light=True, uses="models")
+        until(lambda: self.d.job(first)["state"] == "running")
+        second = self.d.submit(["true"], light=True)
+        until(lambda: self.d.job(second)["state"] == "done")
+        self.assertEqual(self.released(), 0)
+
+    def test_the_tcp_door_cannot_set_a_holder(self):
+        r = self.d.call("POST", "/holders", {"name": "x", "release": ["true"]}, tcp=True)
+        self.assertEqual(r, {"http_status": 403})
 
 
 def windows_processes(marker, name="PING.EXE"):

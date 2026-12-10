@@ -8,8 +8,12 @@
 //! owner plays with by hand are not protected. Where power cannot be read, utilization decides.
 //!
 //! Stopping needs `stop_after` high samples in a row and going back needs `resume_after` quiet
-//! ones, so a short spike or gap does not flip the state. An unreadable sample is
+//! ones, so a short spike or gap does not flip the state. Right after a job of ours, `stop_after`
+//! quiet ones are enough: that many would have shown someone starting. An unreadable sample is
 //! "unmeasurable", never zero.
+//!
+//! The daemon keeps one `nvidia-smi` running that prints a reading every tick, instead of
+//! starting one each tick: each start opens the driver again.
 //!
 //! Inside WSL, `nvidia-smi` gives device totals but no process list; processes holding `/dev/dxg`
 //! are connected to the GPU (a hint, not proof of use), and Windows processes come from the
@@ -109,6 +113,60 @@ fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<String> {
     })
 }
 
+const QUERY: &str = "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit";
+
+fn smi() -> String {
+    which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into())
+}
+
+/// One `nvidia-smi` left running, printing a reading every `every`. Dropping it ends it.
+pub struct SampleStream {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl SampleStream {
+    /// None with a fake GPU (tests read a file each tick) or when it cannot start.
+    pub fn start(every: Duration) -> Option<SampleStream> {
+        if std::env::var_os("KAWARIBANKO_FAKE_GPU").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let ms = (every.as_millis() as u64).max(100).to_string();
+        let mut child = Command::new(smi())
+            .args([QUERY, "--format=csv,noheader,nounits", "-lms", &ms])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let out = child.stdout.take()?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(SampleStream { child, lines })
+    }
+
+    /// The next reading (None inside when it does not parse); None when nothing came within
+    /// `limit` (a driver stuck after sleep) or it ended. Then drop it and start another.
+    pub fn next(&self, limit: Duration) -> Option<Option<Sample>> {
+        self.lines.recv_timeout(limit).ok().map(|l| parse_sample(&l))
+    }
+}
+
+impl Drop for SampleStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub fn read_sample() -> Option<Sample> {
     let text = match std::env::var_os("KAWARIBANKO_FAKE_GPU").filter(|v| !v.is_empty()) {
         Some(fake) => {
@@ -119,15 +177,7 @@ pub fn read_sample() -> Option<Sample> {
             text
         }
         None => {
-            let smi = which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into());
-            let out = output_within(
-                &smi,
-                &[
-                    "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit",
-                    "--format=csv,noheader,nounits",
-                ],
-                Duration::from_secs(5),
-            )?;
+            let out = output_within(&smi(), &[QUERY, "--format=csv,noheader,nounits"], Duration::from_secs(5))?;
             out.trim().lines().next()?.to_string()
         }
     };
@@ -202,7 +252,10 @@ impl OutsideDetector {
         } else {
             self.quiet_run += 1;
             self.high_run = 0;
-            if self.state != GpuState::Free && self.quiet_run >= self.resume_after {
+            // Right after our job, as many quiet samples as it takes to see someone starting are
+            // enough; coming back from someone else's use takes the longer wait.
+            let enough = if self.state == GpuState::Settling { self.stop_after } else { self.resume_after };
+            if self.state != GpuState::Free && self.quiet_run >= enough {
                 self.state = GpuState::Free;
                 self.need_quiet = false;
             }
@@ -369,8 +422,8 @@ mod tests {
         d.quiet(3);
         d.feed(&[at(95, 58.0)], true);
         d.0.job_ended();
-        assert_eq!(d.quiet(2), Settling);
-        assert_eq!(d.quiet(1), Free);
+        assert_eq!(d.quiet(1), Settling);
+        assert_eq!(d.quiet(1), Free); // stop_after quiet samples, not resume_after
     }
 
     #[test]
@@ -380,7 +433,7 @@ mod tests {
         d.0.job_ended();
         d.feed(&[None], false);
         assert_eq!(d.feed(&[at(95, 58.0)], true), Settling); // another light job still runs
-        assert_eq!(d.quiet(2), Settling);
+        assert_eq!(d.quiet(1), Settling);
         assert_eq!(d.quiet(1), Free);
     }
 
