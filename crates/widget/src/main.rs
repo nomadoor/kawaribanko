@@ -14,6 +14,7 @@
 
 mod news;
 mod pop;
+mod record;
 mod snap;
 
 use std::io::{BufRead, BufReader, Write};
@@ -546,7 +547,10 @@ fn make_tray(app: &tauri::App) -> tauri::Result<()> {
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "show" => show_window(app),
             "pause" => pause_from_tray(app),
-            "quit" => app.exit(0),
+            "quit" => {
+                record::write("トレイの「終了」が押された");
+                app.exit(0)
+            }
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {
@@ -714,6 +718,8 @@ fn fit(width: f64, height: f64, window: WebviewWindow) -> Result<(), String> {
 }
 
 fn main() {
+    record::catch_panics();
+    record::started();
     end_children_with_us();
     tauri::Builder::default()
         // A second start shows the window of the first, instead of a second tray and feed.
@@ -792,6 +798,7 @@ fn main() {
                 // object above is for the ends that skip this (a crash, a kill).
                 *lock(&app.state::<Feed>().orders) = None;
                 std::thread::sleep(Duration::from_millis(300));
+                record::ended_by("窓が閉じた");
             }
         });
 }
