@@ -706,6 +706,7 @@ fn fit(width: f64, height: f64, window: WebviewWindow) -> Result<(), String> {
     {
         return Err("size out of range".into());
     }
+    pop::measured(width, height);
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let card: PhysicalSize<u32> = LogicalSize::new(width.ceil(), height.ceil()).to_physical(scale);
     // Out of the tray the window also holds the gap to the taskbar.

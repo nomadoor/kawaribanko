@@ -49,10 +49,10 @@ static SIDE: Mutex<Side> = Mutex::new(Side::Bottom);
 /// slides out from right beside the taskbar rather than from the air past the gap: the side and
 /// the gap in physical pixels, or none.
 static PADDED: Mutex<Option<(Side, i32)>> = Mutex::new(None);
-/// The card's size the page last measured, physical. The window's own size is not read back for
+/// The card's size the page last measured, logical. The window's own size is not read back for
 /// it: a minimized window reports Windows' 160 by 28, and the page, its card unchanged, would
-/// never send the size again.
-static CARD: Mutex<Option<(i32, i32)>> = Mutex::new(None);
+/// never send the size again. Logical, so a move to a screen at another scale still fits.
+static CARD: Mutex<Option<(f64, f64)>> = Mutex::new(None);
 
 /// The taskbar's side of the screen, which the window slides out from.
 #[derive(Debug, PartialEq, Clone, Copy, serde::Serialize)]
@@ -159,16 +159,21 @@ pub fn reaching(card_at: (i32, i32), pad: Option<(Side, i32)>) -> (i32, i32) {
 
 /// The window's size for the card the page measured, physical.
 pub fn window_size(card: (u32, u32)) -> (u32, u32) {
-    let card = (card.0 as i32, card.1 as i32);
-    *lock(&CARD) = Some(card);
-    let (w, h) = padded(card, *lock(&PADDED));
+    let (w, h) = padded((card.0 as i32, card.1 as i32), *lock(&PADDED));
     (w as u32, h as u32)
 }
 
-/// The card's size: as the page last measured it, else from the window before the page has.
+/// The page measured the card (logical pixels), in either placement: kept for when it comes out.
+pub fn measured(width: f64, height: f64) {
+    *lock(&CARD) = Some((width.ceil(), height.ceil()));
+}
+
+/// The card's size, physical at the window's scale now: as the page last measured it, else from
+/// the window before the page has.
 fn card_now(window: &WebviewWindow) -> Option<(i32, i32)> {
-    if let Some(card) = *lock(&CARD) {
-        return Some(card);
+    if let (Some((w, h)), Ok(scale)) = (*lock(&CARD), window.scale_factor()) {
+        let s: tauri::PhysicalSize<u32> = tauri::LogicalSize::new(w, h).to_physical(scale);
+        return Some((s.width as i32, s.height as i32));
     }
     window.outer_size().ok().map(|s| card_of((s.width as i32, s.height as i32)))
 }
@@ -307,8 +312,11 @@ pub fn show(w: &WebviewWindow) {
     DRAGGED.store(false, Ordering::SeqCst);
     let _ = w.emit("float", false);
     crate::snap::clear(w);
-    let _ = w.unminimize();
-    if let Some(card) = *lock(&CARD) {
+    // Only when minimized: restoring a hidden window shows it at once, before the slide.
+    if w.is_minimized().unwrap_or(false) {
+        let _ = w.unminimize();
+    }
+    if let Some(card) = card_now(w) {
         let (cw, ch) = padded(card, *lock(&PADDED));
         let _ = w.set_size(tauri::PhysicalSize::new(cw as u32, ch as u32));
     }
