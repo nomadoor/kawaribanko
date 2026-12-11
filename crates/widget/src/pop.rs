@@ -13,7 +13,8 @@
 //! Dragged off, it floats: a click elsewhere no longer puts it back, it sticks to the screen's
 //! edges like the desktop placement (`snap`), shows a close button, and stays where it was put
 //! when the card changes size (settings, folding). The close button or the tray icon puts it
-//! back. The next time it comes out, it is beside the taskbar again.
+//! back in, and it comes out there again, even after a restart, at once when the widget starts.
+//! The close button forgets the place: the next time it comes out, it is beside the taskbar.
 //!
 //! The other placement, on the desktop, keeps the window where it was put (with `snap`).
 
@@ -53,6 +54,8 @@ static PADDED: Mutex<Option<(Side, i32)>> = Mutex::new(None);
 /// it: a minimized window reports Windows' 160 by 28, and the page, its card unchanged, would
 /// never send the size again. Logical, so a move to a screen at another scale still fits.
 static CARD: Mutex<Option<(f64, f64)>> = Mutex::new(None);
+/// Where it was last left floating, physical, kept across runs (see `spot_file`).
+static SPOT: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 /// The taskbar's side of the screen, which the window slides out from.
 #[derive(Debug, PartialEq, Clone, Copy, serde::Serialize)]
@@ -72,8 +75,51 @@ fn file(app: &AppHandle) -> Option<PathBuf> {
     app.path().app_config_dir().ok().map(|d| d.join("placement"))
 }
 
+fn spot_file(app: &AppHandle) -> Option<PathBuf> {
+    app.path().app_config_dir().ok().map(|d| d.join("floating"))
+}
+
+/// "x y", the place it was left floating; nothing when it is not.
+fn read_spot(text: &str) -> Option<(i32, i32)> {
+    let mut it = text.split_whitespace().map(str::parse::<i32>);
+    match (it.next(), it.next(), it.next()) {
+        (Some(Ok(x)), Some(Ok(y)), None) => Some((x, y)),
+        _ => None,
+    }
+}
+
+fn keep_spot(app: &AppHandle, spot: Option<(i32, i32)>) {
+    *lock(&SPOT) = spot;
+    let Some(f) = spot_file(app) else { return };
+    match spot {
+        Some((x, y)) => {
+            if let Some(d) = f.parent() {
+                let _ = std::fs::create_dir_all(d);
+            }
+            let _ = std::fs::write(f, format!("{x} {y}"));
+        }
+        None => {
+            let _ = std::fs::remove_file(f);
+        }
+    }
+}
+
+/// The place it was left floating, if that is still on a screen.
+fn spot_on_screen(w: &WebviewWindow) -> Option<(i32, i32)> {
+    let (x, y) = (*lock(&SPOT))?;
+    let monitors = w.available_monitors().ok()?;
+    monitors
+        .iter()
+        .any(|m| {
+            let (p, s) = (m.position(), m.size());
+            x >= p.x && y >= p.y - 16 && x < p.x + s.width as i32 && y < p.y + s.height as i32
+        })
+        .then_some((x, y))
+}
+
 /// Reads the placement kept from the last run: out of the tray unless set to the desktop.
 pub fn load(app: &AppHandle) -> bool {
+    *lock(&SPOT) = spot_file(app).and_then(|f| std::fs::read_to_string(f).ok()).and_then(|t| read_spot(&t));
     let tray = file(app).and_then(|f| std::fs::read_to_string(f).ok()).is_none_or(|s| s.trim() != "desktop");
     FROM_TRAY.store(tray, Ordering::SeqCst);
     tray
@@ -281,6 +327,28 @@ pub fn let_go(window: &WebviewWindow) {
     }
 }
 
+/// Stuck where it was let go (from `snap`): the place to come out next time.
+pub fn settled(window: &WebviewWindow) {
+    if floating() {
+        if let Ok(at) = window.outer_position() {
+            keep_spot(window.app_handle(), Some((at.x, at.y)));
+        }
+    }
+}
+
+/// The close button: back in, and next time beside the taskbar.
+pub fn put_away(window: &WebviewWindow) {
+    keep_spot(window.app_handle(), None);
+    go_in(window);
+}
+
+/// At start: out at once where it was left floating, if it was.
+pub fn start(window: &WebviewWindow) {
+    if from_tray() && spot_on_screen(window).is_some() {
+        show(window);
+    }
+}
+
 pub fn seen(icon: (i32, i32, i32, i32)) {
     *lock(&ICON) = Some(icon);
 }
@@ -309,8 +377,9 @@ pub fn show(w: &WebviewWindow) {
         let _ = w.set_focus();
         return;
     }
-    DRAGGED.store(false, Ordering::SeqCst);
-    let _ = w.emit("float", false);
+    let spot = spot_on_screen(w);
+    DRAGGED.store(spot.is_some(), Ordering::SeqCst);
+    let _ = w.emit("float", spot.is_some());
     crate::snap::clear(w);
     // Only when minimized: restoring a hidden window shows it at once, before the slide.
     if w.is_minimized().unwrap_or(false) {
@@ -320,9 +389,16 @@ pub fn show(w: &WebviewWindow) {
         let (cw, ch) = padded(card, *lock(&PADDED));
         let _ = w.set_size(tauri::PhysicalSize::new(cw as u32, ch as u32));
     }
-    place(w);
+    if let Some(at) = spot {
+        // Where it was left: no padding toward the taskbar, and it fades in instead of sliding.
+        unpad(w);
+        *lock(&PLACED) = Some(at);
+        let _ = w.set_position(PhysicalPosition::new(at.0, at.1));
+    } else {
+        place(w);
+    }
     COMING.store(true, Ordering::SeqCst);
-    let _ = w.emit("pop", *lock(&SIDE));
+    let _ = w.emit("pop", if spot.is_some() { None } else { Some(*lock(&SIDE)) });
     let w = w.clone();
     std::thread::spawn(move || {
         std::thread::sleep(READY_WAIT);
@@ -333,6 +409,7 @@ pub fn show(w: &WebviewWindow) {
 /// The page has the card out of sight, ready to slide it out.
 pub fn ready(w: &WebviewWindow) {
     if COMING.swap(false, Ordering::SeqCst) {
+        let _ = w.emit("float", floating()); // again: at start the page may not have heard it
         let _ = w.set_always_on_top(true);
         let _ = w.show();
         let _ = w.set_focus();
@@ -367,6 +444,16 @@ pub fn lost_focus(w: &WebviewWindow) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_kept_place_is_read_back_and_anything_else_is_none() {
+        assert_eq!(read_spot("4200 -5"), Some((4200, -5)));
+        assert_eq!(read_spot("4200 -5\n"), Some((4200, -5)));
+        assert_eq!(read_spot(""), None);
+        assert_eq!(read_spot("4200"), None);
+        assert_eq!(read_spot("a b"), None);
+        assert_eq!(read_spot("1 2 3"), None);
+    }
 
     const BOUNDS: (i32, i32, i32, i32) = (0, 0, 1920, 1080);
     const SIZE: (i32, i32) = (320, 260);
