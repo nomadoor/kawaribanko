@@ -49,6 +49,10 @@ static SIDE: Mutex<Side> = Mutex::new(Side::Bottom);
 /// slides out from right beside the taskbar rather than from the air past the gap: the side and
 /// the gap in physical pixels, or none.
 static PADDED: Mutex<Option<(Side, i32)>> = Mutex::new(None);
+/// The card's size the page last measured, physical. The window's own size is not read back for
+/// it: a minimized window reports Windows' 160 by 28, and the page, its card unchanged, would
+/// never send the size again.
+static CARD: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 /// The taskbar's side of the screen, which the window slides out from.
 #[derive(Debug, PartialEq, Clone, Copy, serde::Serialize)]
@@ -155,8 +159,18 @@ pub fn reaching(card_at: (i32, i32), pad: Option<(Side, i32)>) -> (i32, i32) {
 
 /// The window's size for the card the page measured, physical.
 pub fn window_size(card: (u32, u32)) -> (u32, u32) {
-    let (w, h) = padded((card.0 as i32, card.1 as i32), *lock(&PADDED));
+    let card = (card.0 as i32, card.1 as i32);
+    *lock(&CARD) = Some(card);
+    let (w, h) = padded(card, *lock(&PADDED));
     (w as u32, h as u32)
+}
+
+/// The card's size: as the page last measured it, else from the window before the page has.
+fn card_now(window: &WebviewWindow) -> Option<(i32, i32)> {
+    if let Some(card) = *lock(&CARD) {
+        return Some(card);
+    }
+    window.outer_size().ok().map(|s| card_of((s.width as i32, s.height as i32)))
 }
 
 fn card_of(window: (i32, i32)) -> (i32, i32) {
@@ -168,8 +182,7 @@ fn card_of(window: (i32, i32)) -> (i32, i32) {
 }
 
 fn pad(window: &WebviewWindow, to: Option<(Side, i32)>) {
-    let Ok(size) = window.outer_size() else { return };
-    let card = card_of((size.width as i32, size.height as i32));
+    let Some(card) = card_now(window) else { return };
     *lock(&PADDED) = to;
     let (w, h) = padded(card, to);
     let _ = window.set_size(tauri::PhysicalSize::new(w as u32, h as u32));
@@ -214,8 +227,7 @@ pub fn place(window: &WebviewWindow) {
     if *lock(&PADDED) != Some((side, gap)) {
         pad(window, Some((side, gap)));
     }
-    let Ok(size) = window.outer_size() else { return };
-    let card = card_of((size.width as i32, size.height as i32));
+    let Some(card) = card_now(window) else { return };
     let (side, card_at) = beside(icon, card, bounds, work, gap);
     let at = reaching(card_at, Some((side, gap)));
     *lock(&SIDE) = side;
@@ -268,8 +280,9 @@ pub fn seen(icon: (i32, i32, i32, i32)) {
     *lock(&ICON) = Some(icon);
 }
 
+/// Minimized (Win+D, Win+M) counts as in: the next click brings it out.
 fn out(w: &WebviewWindow) -> bool {
-    w.is_visible().unwrap_or(false) && !GOING.load(Ordering::SeqCst)
+    w.is_visible().unwrap_or(false) && !w.is_minimized().unwrap_or(false) && !GOING.load(Ordering::SeqCst)
 }
 
 /// A click on the tray icon: out, or back in when it is out.
@@ -294,6 +307,11 @@ pub fn show(w: &WebviewWindow) {
     DRAGGED.store(false, Ordering::SeqCst);
     let _ = w.emit("float", false);
     crate::snap::clear(w);
+    let _ = w.unminimize();
+    if let Some(card) = *lock(&CARD) {
+        let (cw, ch) = padded(card, *lock(&PADDED));
+        let _ = w.set_size(tauri::PhysicalSize::new(cw as u32, ch as u32));
+    }
     place(w);
     COMING.store(true, Ordering::SeqCst);
     let _ = w.emit("pop", *lock(&SIDE));
