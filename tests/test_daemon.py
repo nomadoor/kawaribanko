@@ -953,6 +953,20 @@ class ComfyTest(unittest.TestCase):
         finally:
             fake.close()
 
+    def test_a_comfy_with_nothing_loaded_is_not_waited_for(self):
+        self.gpu.write_text("0,500,24564")
+        fake = FakeComfy(self.gpu)
+        fake.on_free = lambda: None  # nothing to let go: VRAM stays where it is
+        try:
+            began_comfy = time.monotonic()
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            began = time.monotonic()
+            out = self.kwb("run", "--", "echo", "the render")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertLess(time.monotonic() - began, 8, began - began_comfy)
+        finally:
+            fake.close()
+
     def test_the_next_generation_on_the_same_comfy_keeps_the_models(self):
         fake = FakeComfy(self.gpu)
         try:

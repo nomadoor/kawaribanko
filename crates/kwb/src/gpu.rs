@@ -8,9 +8,12 @@
 //! owner plays with by hand are not protected. Where power cannot be read, utilization decides.
 //!
 //! Stopping needs `stop_after` high samples in a row and going back needs `resume_after` quiet
-//! ones, so a short spike or gap does not flip the state. Right after a job of ours, `stop_after`
-//! quiet ones are enough: that many would have shown someone starting. An unreadable sample is
-//! "unmeasurable", never zero.
+//! ones, so a short spike or gap does not flip the state. An unreadable sample is "unmeasurable",
+//! never zero.
+//!
+//! It judges only while no job of ours runs: under our own load nobody else can be told apart.
+//! So one job follows another without a look in between, and the owner who wants the GPU by hand
+//! while the queue is busy holds the queue (the widget's pause) instead.
 //!
 //! The daemon keeps one `nvidia-smi` running that prints a reading every tick, instead of
 //! starting one each tick: each start opens the driver again.
@@ -210,21 +213,11 @@ pub struct OutsideDetector {
     pub state: GpuState,
     high_run: u32,
     quiet_run: u32,
-    /// Quiet samples are owed (at start, and after each job of ours).
-    need_quiet: bool,
 }
 
 impl OutsideDetector {
     pub fn new(high: i64, stop_after: u32, resume_after: u32) -> Self {
-        OutsideDetector {
-            high,
-            stop_after,
-            resume_after,
-            state: GpuState::Unmeasurable,
-            high_run: 0,
-            quiet_run: 0,
-            need_quiet: true,
-        }
+        OutsideDetector { high, stop_after, resume_after, state: GpuState::Unmeasurable, high_run: 0, quiet_run: 0 }
     }
 
     pub fn feed(&mut self, sample: Option<Sample>, ai_running: bool) -> GpuState {
@@ -239,7 +232,7 @@ impl OutsideDetector {
             self.high_run = 0;
             self.quiet_run = 0;
             if self.state == GpuState::Unmeasurable {
-                self.state = if self.need_quiet { GpuState::Settling } else { GpuState::Free };
+                self.state = GpuState::Free;
             }
             return self.state;
         }
@@ -252,26 +245,11 @@ impl OutsideDetector {
         } else {
             self.quiet_run += 1;
             self.high_run = 0;
-            // Right after our job, as many quiet samples as it takes to see someone starting are
-            // enough; coming back from someone else's use takes the longer wait.
-            let enough = if self.state == GpuState::Settling { self.stop_after } else { self.resume_after };
-            if self.state != GpuState::Free && self.quiet_run >= enough {
+            if self.state != GpuState::Free && self.quiet_run >= self.resume_after {
                 self.state = GpuState::Free;
-                self.need_quiet = false;
             }
         }
         self.state
-    }
-
-    /// Right after one of our jobs ends, wait for quiet samples before the next start, so that
-    /// the owner starting something at that moment is seen first.
-    pub fn job_ended(&mut self) {
-        if self.state != GpuState::Outside {
-            self.state = GpuState::Settling;
-        }
-        self.need_quiet = true;
-        self.high_run = 0;
-        self.quiet_run = 0;
     }
 }
 
@@ -417,31 +395,18 @@ mod tests {
     }
 
     #[test]
-    fn after_our_job_ends_quiet_samples_are_needed_before_the_next_start() {
+    fn one_job_of_ours_follows_another_without_a_look_in_between() {
+        let mut d = Feeder::new();
+        d.quiet(3);
+        assert_eq!(d.feed(&[at(95, 58.0)], true), Free);
+        assert_eq!(d.feed(&[at(95, 58.0)], false), Free); // free the moment it ends
+    }
+
+    #[test]
+    fn the_owner_starting_after_our_queue_runs_dry_is_caught() {
         let mut d = Feeder::new();
         d.quiet(3);
         d.feed(&[at(95, 58.0)], true);
-        d.0.job_ended();
-        assert_eq!(d.quiet(1), Settling);
-        assert_eq!(d.quiet(1), Free); // stop_after quiet samples, not resume_after
-    }
-
-    #[test]
-    fn a_measuring_gap_does_not_skip_the_quiet_wait_after_a_job() {
-        let mut d = Feeder::new();
-        d.quiet(3);
-        d.0.job_ended();
-        d.feed(&[None], false);
-        assert_eq!(d.feed(&[at(95, 58.0)], true), Settling); // another light job still runs
-        assert_eq!(d.quiet(1), Settling);
-        assert_eq!(d.quiet(1), Free);
-    }
-
-    #[test]
-    fn the_owner_starting_right_after_our_job_ends_is_caught() {
-        let mut d = Feeder::new();
-        d.quiet(3);
-        d.0.job_ended();
         assert_eq!(d.busy(2), Outside);
     }
 

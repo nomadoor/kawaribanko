@@ -419,7 +419,6 @@ fn gpu_words(state: &str) -> &str {
         "free" => "空き",
         "outside" => "窓口の外でGPUが使われている",
         "unmeasurable" => "測れない",
-        "settling" => "前の作業が終わった直後で様子見",
         other => other,
     }
 }

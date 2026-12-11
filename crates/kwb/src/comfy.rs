@@ -425,9 +425,11 @@ fn free_if_alone(comfy: &Comfy) {
             return;
         }
         let Some(now) = crate::gpu::read_sample().and_then(|s| s.mem_used) else { continue };
+        // Done once it stops falling, whether it fell or not: a ComfyUI with nothing loaded has
+        // nothing to wait for.
         if now + 64 < last {
             steady = 0;
-        } else if now < before - 256 {
+        } else {
             steady += 1;
             if steady >= 3 {
                 break;

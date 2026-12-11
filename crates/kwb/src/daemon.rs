@@ -844,7 +844,6 @@ impl Core {
 
     fn job_ended(&mut self) {
         self.last_end = mono();
-        self.detector.job_ended();
     }
 
     /// Each reading counts once, and a reading begun before our last job ended does not count as
@@ -1073,7 +1072,7 @@ impl Core {
         if hold {
             ahead = None;
             why = Some("本人が止めている".into());
-        } else if !matches!(self.detector.state, GpuState::Free | GpuState::Settling) {
+        } else if self.detector.state != GpuState::Free {
             ahead = None;
             why = Some(if self.detector.state == GpuState::Outside {
                 "窓口の外でGPUが使われている".into()
@@ -1440,19 +1439,17 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_begun_before_our_job_ended_is_not_quiet_after_it() {
+    fn a_reading_begun_before_our_job_ended_is_not_counted_after_it() {
+        // The tail of our own job's load must not read as someone outside.
         let dir = tempfile::tempdir().unwrap();
         let mut c = core(dir.path());
         c.feed(reading(1, 0, None), false);
         c.feed(reading(2, 0, None), false);
         let began = mono();
         c.job_ended();
-        for n in 3..=5 {
-            c.feed(reading(n, 0, Some(began - 1.0)), false);
+        for n in 3..=6 {
+            c.feed(reading(n, 95, Some(began - 1.0)), false);
         }
-        assert_eq!(c.detector.state, GpuState::Settling);
-        c.feed(reading(6, 0, None), false);
-        c.feed(reading(7, 0, None), false);
         assert_eq!(c.detector.state, GpuState::Free);
     }
 
