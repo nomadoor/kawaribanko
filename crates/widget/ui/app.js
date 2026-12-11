@@ -60,7 +60,7 @@ function moveOrder(all, keysAfter, key, version) {
   return { op: 'move', ids, before, version };
 }
 
-const GPU_WORDS = { free: 'idle', outside: '窓口の外で使用中', unmeasurable: 'GPUが測れない', settling: '落ち着くのを待っている' };
+const GPU_WORDS = { free: 'idle', outside: '窓口の外で使用中', unmeasurable: 'GPUが測れない' };
 
 // One lane per running job, each with its own progress; when nothing runs, one quiet lane says
 // why. Jobs on another PC (a `pc` field, for later) are told apart by colour.

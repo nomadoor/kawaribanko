@@ -17,8 +17,6 @@ pub enum GpuState {
     Outside,
     /// It cannot be read (nvidia-smi failed or hangs); nothing new starts.
     Unmeasurable,
-    /// One of our jobs just ended; waiting for quiet readings before the next start.
-    Settling,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

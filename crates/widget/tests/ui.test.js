@@ -65,7 +65,6 @@ test('one quiet lane says why nothing runs, and unknown counts are not zero', ()
   assert.deepStrictEqual(summaryOf(status({ hold: true, queue: [job(1, 'a')] }), null).paused, true);
   assert.strictEqual(lanesOf(status({ ready: false }), null)[0].name, '記録を照合中…');
   assert.strictEqual(lanesOf(status({ gpu: { state: 'outside' } }), null)[0].icon, 'warn');
-  assert.strictEqual(lanesOf(status({ gpu: { state: 'settling' } }), null)[0].icon, 'idle');
 });
 
 test('folded, the header still says why nothing may run, but not that all is quiet', () => {
