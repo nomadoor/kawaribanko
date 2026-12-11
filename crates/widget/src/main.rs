@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod news;
+mod ontop;
 mod pop;
 mod record;
 mod snap;
@@ -778,6 +779,7 @@ fn main() {
             make_tray(app)?;
             if let Some(w) = app.get_webview_window("main") {
                 snap::magnet(&w);
+                ontop::keep(&w);
             }
             // Out of the tray, it starts hidden and comes out on a click; on the desktop it
             // starts where it was left.
