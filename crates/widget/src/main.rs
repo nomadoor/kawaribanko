@@ -13,6 +13,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod news;
+mod ontop;
 mod pop;
 mod record;
 mod snap;
@@ -684,7 +685,7 @@ fn set_placement(tray: bool, window: WebviewWindow) {
 /// The close button of a floating window: back into the tray.
 #[tauri::command]
 fn close(window: WebviewWindow) {
-    pop::go_in(&window);
+    pop::put_away(&window);
 }
 
 /// The page has the card out of sight and is ready to slide it out of the tray.
@@ -706,6 +707,7 @@ fn fit(width: f64, height: f64, window: WebviewWindow) -> Result<(), String> {
     {
         return Err("size out of range".into());
     }
+    pop::measured(width, height);
     let scale = window.scale_factor().map_err(|e| e.to_string())?;
     let card: PhysicalSize<u32> = LogicalSize::new(width.ceil(), height.ceil()).to_physical(scale);
     // Out of the tray the window also holds the gap to the taskbar.
@@ -777,11 +779,15 @@ fn main() {
             make_tray(app)?;
             if let Some(w) = app.get_webview_window("main") {
                 snap::magnet(&w);
+                ontop::keep(&w);
             }
-            // Out of the tray, it starts hidden and comes out on a click; on the desktop it
-            // starts where it was left.
-            if !pop::load(app.handle()) {
-                if let Some(w) = app.get_webview_window("main") {
+            // Out of the tray, it starts hidden and comes out on a click, or where it was left
+            // floating; on the desktop it starts where it was left.
+            let tray = pop::load(app.handle());
+            if let Some(w) = app.get_webview_window("main") {
+                if tray {
+                    pop::start(&w); // out at once if it was left floating
+                } else {
                     let _ = w.show();
                 }
             }

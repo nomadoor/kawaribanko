@@ -410,11 +410,16 @@ if (typeof document !== 'undefined') {
   // do (see pop.rs): out of sight first, then the window shows and the card slides out.
   const away = { left: 'translateX(-100%)', right: 'translateX(100%)', top: 'translateY(-100%)', bottom: 'translateY(100%)' };
   const slide = (to, how) => { document.body.style.transition = how; document.body.style.transform = to };
+  // No side: where it was left floating, it fades in.
   T.event.listen('pop', ev => {
-    document.body.style.opacity = ''; slide(away[ev.payload] || away.bottom, 'none'); document.body.getBoundingClientRect();
+    const b = document.body.style;
+    if (!ev.payload) { slide('', 'none'); b.transition = 'none'; b.opacity = '0' }
+    else { b.opacity = ''; slide(away[ev.payload], 'none') }
+    document.body.getBoundingClientRect();
+    const out = ev.payload ? () => slide('', 'transform 267ms cubic-bezier(.1,.9,.2,1)') : () => { b.transition = 'opacity 150ms'; b.opacity = '' };
     T.core.invoke('ready')
-      .then(() => requestAnimationFrame(() => requestAnimationFrame(() => slide('', 'transform 267ms cubic-bezier(.1,.9,.2,1)'))))
-      .catch(() => slide('', 'none'))
+      .then(() => requestAnimationFrame(() => requestAnimationFrame(out)))
+      .catch(() => { b.transition = 'none'; b.opacity = ''; slide('', 'none') })
   });
   // The window reaches over the gap to the taskbar; the gap stays clear on that side.
   T.event.listen('pad', ev => {
