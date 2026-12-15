@@ -97,6 +97,9 @@ pub struct Status {
     pub running: Vec<RunningJob>,
     pub queue: Vec<QueuedJob>,
     pub recent: Vec<JobView>,
+    /// Servers started with `kwb serve` that are up: holders, out of the queue.
+    #[serde(default)]
+    pub serving: Vec<JobView>,
 }
 
 /// One job in full (`GET /jobs/ID`), without its environment or token.
@@ -120,6 +123,13 @@ pub struct JobDetail {
     pub cancel: i64,
     pub log: Option<String>,
     pub reason: Option<String>,
+    /// For `kwb serve`: the holder name of the server.
+    #[serde(default)]
+    pub serve: Option<String>,
+    /// MiB the card still held more after the job than at its lowest while it ran, when that
+    /// was a lot: something the job started kept its memory.
+    #[serde(default)]
+    pub vram_left: Option<i64>,
 }
 
 /// A process connected to the GPU that is not one of the window's jobs.
@@ -140,6 +150,7 @@ pub fn state_words(state: &str) -> &str {
         "queued" => "待っている",
         "starting" => "始めるところ",
         "running" => "走っている",
+        "serving" => "居座っている",
         "done" => "成功した",
         "failed" => "失敗した",
         "cancelled" => "取り消された",

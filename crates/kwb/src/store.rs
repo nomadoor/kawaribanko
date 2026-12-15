@@ -18,7 +18,7 @@ CREATE TABLE IF NOT EXISTS jobs (
   session TEXT, light INTEGER NOT NULL DEFAULT 0, after INTEGER, eta_declared REAL,
   state TEXT NOT NULL, submitted_at REAL NOT NULL, started_at REAL, ended_at REAL,
   exit_code INTEGER, pid INTEGER, pid_start TEXT, cancel INTEGER NOT NULL DEFAULT 0, log TEXT,
-  reason TEXT, uses TEXT
+  reason TEXT, uses TEXT, serve TEXT, ready TEXT, vram_left INTEGER, ready_at REAL
 );
 CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
 ";
@@ -31,7 +31,7 @@ CREATE INDEX IF NOT EXISTS jobs_ended ON jobs(ended_at);
 
 /// Columns added after the first databases were made, with what old rows get. Those databases
 /// exist only on the owner's own PC, from before the first commit; nothing was ever published.
-const ADDED_COLUMNS: [(&str, &str); 17] = [
+const ADDED_COLUMNS: [(&str, &str); 21] = [
     ("submit_id", "TEXT"),
     ("token", "TEXT"),
     ("label", "TEXT"),
@@ -49,6 +49,10 @@ const ADDED_COLUMNS: [(&str, &str); 17] = [
     ("log", "TEXT"),
     ("reason", "TEXT"),
     ("uses", "TEXT"),
+    ("serve", "TEXT"),
+    ("ready", "TEXT"),
+    ("vram_left", "INTEGER"),
+    ("ready_at", "REAL"),
 ];
 
 pub fn random_hex(bytes: usize) -> String {
@@ -83,6 +87,13 @@ pub struct Job {
     pub reason: Option<String>,
     /// The holder this job works through (see `daemon::Core::holders`): left loaded at its start.
     pub uses: Option<String>,
+    /// For `kwb serve`: the holder name the server becomes once it is ready.
+    pub serve: Option<String>,
+    /// For `kwb serve`: the shell command that succeeds once the server is ready.
+    pub ready: Option<String>,
+    /// MiB the card held more after the job than at its lowest while it ran, when that is a lot:
+    /// something it started kept its memory (a server left behind).
+    pub vram_left: Option<i64>,
 }
 
 impl Job {
@@ -111,6 +122,9 @@ impl Job {
             log: r.get("log")?,
             reason: r.get("reason")?,
             uses: r.get("uses")?,
+            serve: r.get("serve")?,
+            ready: r.get("ready")?,
+            vram_left: r.get("vram_left")?,
         })
     }
 
@@ -165,7 +179,7 @@ impl Store {
         }
         let leaders: Vec<(i64, i64)> = self
             .db
-            .prepare("SELECT id, pid FROM jobs WHERE state IN ('starting','running') AND pid IS NOT NULL AND pid_start IS NULL")?
+            .prepare("SELECT id, pid FROM jobs WHERE state IN ('starting','running','serving') AND pid IS NOT NULL AND pid_start IS NULL")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<Result<_>>()?;
         for (id, pid) in leaders {

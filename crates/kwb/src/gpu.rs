@@ -12,8 +12,11 @@
 //! never zero.
 //!
 //! It judges only while no job of ours runs: under our own load nobody else can be told apart.
-//! So one job follows another without a look in between, and the owner who wants the GPU by hand
-//! while the queue is busy holds the queue (the widget's pause) instead.
+//! When a job ends, the next one waits for a single reading begun after the job's processes were
+//! gone, and starts if that reading is quiet (the daemon checks this, not the detector). Work the
+//! job left running outside itself (a training in a container it only followed, a generation it
+//! sent to a server) shows there as power. The owner who wants the GPU by hand while the queue is
+//! busy holds the queue (the widget's pause) instead.
 //!
 //! The daemon keeps one `nvidia-smi` running that prints a reading every tick, instead of
 //! starting one each tick: each start opens the driver again.
@@ -220,6 +223,11 @@ impl OutsideDetector {
         OutsideDetector { high, stop_after, resume_after, state: GpuState::Unmeasurable, high_run: 0, quiet_run: 0 }
     }
 
+    /// Below the line: nothing outside is working.
+    pub fn quiet(&self, sample: &Sample) -> bool {
+        sample.load() < self.high as f64
+    }
+
     pub fn feed(&mut self, sample: Option<Sample>, ai_running: bool) -> GpuState {
         let Some(sample) = sample else {
             self.state = GpuState::Unmeasurable;
@@ -395,11 +403,14 @@ mod tests {
     }
 
     #[test]
-    fn one_job_of_ours_follows_another_without_a_look_in_between() {
+    fn one_high_reading_after_our_job_is_not_yet_someone_outside() {
+        // The daemon holds the next job on it; the state itself waits for more.
         let mut d = Feeder::new();
         d.quiet(3);
         assert_eq!(d.feed(&[at(95, 58.0)], true), Free);
-        assert_eq!(d.feed(&[at(95, 58.0)], false), Free); // free the moment it ends
+        assert_eq!(d.feed(&[at(95, 58.0)], false), Free);
+        assert!(!d.0.quiet(&at(95, 58.0).unwrap()));
+        assert!(d.0.quiet(&at(0, 6.0).unwrap()));
     }
 
     #[test]

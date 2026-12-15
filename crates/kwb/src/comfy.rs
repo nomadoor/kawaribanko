@@ -440,7 +440,8 @@ fn free_if_alone(comfy: &Comfy) {
     if last < before - 256 {
         println!("kawaribanko: モデルを下ろした（VRAM {before} → {last} MiB）");
     } else {
-        println!("kawaribanko: /free のあともVRAMが減らなかった（{before} MiB）");
+        // The reading is the whole card's: what it holds need not be this ComfyUI's.
+        println!("kawaribanko: このComfyUIから下ろすものはなかった（カード全体の VRAM は {before} MiB）");
     }
 }
 
