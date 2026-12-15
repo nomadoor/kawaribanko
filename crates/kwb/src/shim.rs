@@ -123,7 +123,9 @@ impl Ready {
     /// No server will come of it: what is left is stopped, by the same road as the time limit.
     fn give_up(&mut self, why: &str) {
         if self.gave_up.is_none() {
-            eprintln!("kawaribanko: {why}ので止める");
+            if children_besides(self.running.map(|(p, _)| p)) {
+                eprintln!("kawaribanko: {why}ので止める");
+            }
             self.cut();
             forward(libc::SIGTERM);
             self.gave_up = Some(std::time::Instant::now());
@@ -441,9 +443,9 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             continue; // there may be more to collect at once
         }
         if std::mem::take(&mut passed) {
-            // A check that passed while no server is left found some other one on that port.
-            let alive = code.is_none() || children_besides(None);
-            if ready.as_mut().is_some_and(|r| r.gave_up.is_none() && alive && r.say_ready()) {
+            // Judged only now that whatever ended meanwhile is reaped: a check that passed when no
+            // server is left has ended the loop (ECHILD) and is never counted.
+            if ready.as_mut().is_some_and(|r| r.gave_up.is_none() && r.say_ready()) {
                 ready = None;
             }
         }
@@ -453,8 +455,11 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         if let Some(sig) = take_signal(&set, 50) {
             // The whole tree, not only direct children. Stopped while coming up: never ready.
             forward(sig);
-            if let Some(mut r) = ready.take() {
+            if let Some(r) = ready.as_mut() {
                 r.cut();
+                if r.gave_up.is_none() {
+                    ready = None;
+                } // else kept: what ignores the stop still gets SIGKILL
             }
         }
     }

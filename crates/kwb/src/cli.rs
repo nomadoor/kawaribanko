@@ -1158,8 +1158,13 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             // A ComfyUI of kwb serve is a holder already, let go by stopping it.
             let holder = match uses.filter(|u| !u.is_empty()) {
                 Some(name) => {
-                    // This address is the server of that job now; an old registration of it goes.
-                    try_post("/holders", &json!({"name": holder, "release": null}));
+                    // When that name is a server of kwb serve, this address is that server now:
+                    // an old registration of it goes. A name not known leaves it.
+                    let served = call::<std::collections::BTreeMap<String, Vec<String>>>("GET", "/holders", None)
+                        .is_ok_and(|h| h.get(&name).is_some_and(|r| r.iter().any(|a| a == "__unserve")));
+                    if served {
+                        try_post("/holders", &json!({"name": holder, "release": null}));
+                    }
                     name
                 }
                 None if try_post("/holders", &json!({"name": holder, "release": release})) => holder,

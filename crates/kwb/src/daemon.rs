@@ -632,16 +632,6 @@ impl Core {
         let id = job.id;
         let log = self.cfg.home.join("logs").join(format!("{id}.log"));
         let log_text = log.to_string_lossy().into_owned();
-        // From the reading before it starts: a job may fill the card before the next one.
-        if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
-            self.vram_low.insert(id, mib);
-        }
-        // Beside one of ours, even one whose processes are already gone: what is left is either's.
-        let beside = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
-        if !beside.is_empty() {
-            self.crowded.insert(id);
-            self.crowded.extend(beside);
-        }
         // Written before launch: a crash right after leaves "starting" with the token known.
         self.store.tx(|s| {
             s.exec("UPDATE jobs SET state='starting', started_at=?, log=? WHERE id=?", params![now(), log_text, id])?;
@@ -676,6 +666,17 @@ impl Core {
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
+                // From the reading before it started: a job may fill the card before the next one.
+                if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
+                    self.vram_low.insert(id, mib);
+                }
+                // Beside one of ours, even one whose processes are gone: what is left is either's.
+                let beside =
+                    self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
+                if !beside.is_empty() {
+                    self.crowded.insert(id);
+                    self.crowded.extend(beside);
+                }
                 let pid = child.id() as i64;
                 self.procs.insert(id, child);
                 self.store.tx(|s| {
@@ -804,10 +805,9 @@ impl Core {
             };
             self.store.tx(|s| {
                 s.exec(
-                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?,
-                     reason=CASE WHEN ? THEN COALESCE(?, reason) ELSE ? END, env='{}' WHERE id=?",
-                    // A stop that came too late leaves no reason on what ended by itself.
-                    params![state, code, now(), vram_left, told, why, why, id],
+                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?, reason=COALESCE(?, reason),
+                     env='{}' WHERE id=?",
+                    params![state, code, now(), vram_left, why, id],
                 )?;
                 s.bump_version()
             })?;
