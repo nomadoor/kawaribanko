@@ -549,6 +549,8 @@ impl Core {
             }
             // The caller only wanted it out of the queue; it has started.
             "starting" | "running" | "serving" if if_queued => Ok("running"),
+            // Its processes are gone; it is being written down as it ended.
+            "starting" | "running" | "serving" if self.gone_at.contains_key(&id) => Ok("ended"),
             "starting" | "running" | "serving" => {
                 self.store.exec(
                     "UPDATE jobs SET cancel=MAX(cancel, ?), reason=COALESCE(reason, ?) WHERE id=?",
@@ -633,6 +635,12 @@ impl Core {
         // From the reading before it starts: a job may fill the card before the next one.
         if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
             self.vram_low.insert(id, mib);
+        }
+        // Beside one of ours, even one whose processes are already gone: what is left is either's.
+        let beside = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
+        if !beside.is_empty() {
+            self.crowded.insert(id);
+            self.crowded.extend(beside);
         }
         // Written before launch: a crash right after leaves "starting" with the token known.
         self.store.tx(|s| {
@@ -788,12 +796,18 @@ impl Core {
                 None => ("lost", None), // the supervisor itself was killed: result unknown
             };
             // Stopped is how a server is let go; its signal is no failure to report.
-            let code = if job.state == "serving" && told { Some(0) } else { code };
+            let code = match code {
+                _ if job.state == "serving" && told => Some(0),
+                // Failed, so not 0, whatever the command returned.
+                Some(0) if why.is_some() => Some(1),
+                c => c,
+            };
             self.store.tx(|s| {
                 s.exec(
-                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?, reason=COALESCE(?, reason),
-                     env='{}' WHERE id=?",
-                    params![state, code, now(), vram_left, why, id],
+                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?,
+                     reason=CASE WHEN ? THEN COALESCE(?, reason) ELSE ? END, env='{}' WHERE id=?",
+                    // A stop that came too late leaves no reason on what ended by itself.
+                    params![state, code, now(), vram_left, told, why, why, id],
                 )?;
                 s.bump_version()
             })?;
@@ -831,7 +845,11 @@ impl Core {
     /// (`after`), and only when no other job of ours could hold that memory. A server, or a job
     /// through a holder, is meant to leave memory behind.
     fn left_behind(&self, job: &Job, reading: &Reading, after: bool) -> Result<Option<i64>> {
-        if !after || job.state == "serving" || job.serve.is_some() || job.uses.is_some() || self.crowded.contains(&job.id)
+        if !after
+            || job.state == "serving"
+            || job.serve.is_some()
+            || job.uses.is_some()
+            || self.crowded.contains(&job.id)
         {
             return Ok(None);
         }

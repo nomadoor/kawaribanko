@@ -1262,6 +1262,7 @@ class ServeTest(unittest.TestCase):
         until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
         self.assertEqual(self.state(s), "failed")
         self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+        self.assertEqual(self.d.job(s)["exit_code"], 1)  # failed: not the 0 its script returned
         until(lambda: self.state(b) != "queued")
         self.assertNotEqual(self.state(b), "done")
 
@@ -1271,6 +1272,11 @@ class ServeTest(unittest.TestCase):
         until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
         self.assertEqual(self.state(s), "failed")
         self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+
+    def test_a_command_that_fails_leaving_a_server_behind_has_it_stopped(self):
+        s = self.serve(ready="false", cmd=("sh", "-c", "sleep 300 & exit 1"))
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=10)
+        self.assertEqual(self.state(s), "failed")
 
     def test_a_server_let_go_ended_well(self):
         s = self.serve()

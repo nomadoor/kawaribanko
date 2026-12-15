@@ -92,6 +92,8 @@ struct Ready {
     running: Option<(i32, std::time::Instant)>,
     /// When it gave up waiting and sent SIGTERM.
     gave_up: Option<std::time::Instant>,
+    /// The ready file could not be written; said once.
+    unwritten: bool,
 }
 
 impl Ready {
@@ -99,20 +101,32 @@ impl Ready {
         let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
         let now = std::time::Instant::now();
         let check = std::env::var(READY_ENV).unwrap_or_default();
-        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None })
+        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None, unwritten: false })
     }
 
     /// True once the daemon can hear it; a file that cannot be written leaves the checks going.
-    fn say_ready(&self) -> bool {
+    fn say_ready(&mut self) -> bool {
         match std::fs::write(&self.file, b"") {
             Ok(()) => {
                 println!("kawaribanko: 準備ができた。順番を返して居座りになる");
                 true
             }
             Err(e) => {
-                eprintln!("kawaribanko: 準備ができたことを窓口に伝えられない: {e}");
+                if !std::mem::replace(&mut self.unwritten, true) {
+                    eprintln!("kawaribanko: 準備ができたことを窓口に伝えられない: {e}");
+                }
                 false
             }
+        }
+    }
+
+    /// No server will come of it: what is left is stopped, by the same road as the time limit.
+    fn give_up(&mut self, why: &str) {
+        if self.gave_up.is_none() {
+            eprintln!("kawaribanko: {why}ので止める");
+            self.cut();
+            forward(libc::SIGTERM);
+            self.gave_up = Some(std::time::Instant::now());
         }
     }
 
@@ -129,8 +143,9 @@ impl Ready {
     fn tend(&mut self, set: &libc::sigset_t, main_done: bool) -> bool {
         let now = std::time::Instant::now();
         if let Some(at) = self.gave_up {
-            if now - at > KILL_AFTER {
-                forward(libc::SIGKILL); // again each round: what forks meanwhile goes too
+            if now - at > KILL_AFTER && now >= self.next {
+                forward(libc::SIGKILL); // again each second: what forks meanwhile goes too
+                self.next = now + READY_EVERY;
             }
             return true;
         }
@@ -146,9 +161,8 @@ impl Ready {
             }
             Some(_) => {}
             None if now - self.since > READY_LIMIT => {
-                eprintln!("kawaribanko: 15分たっても準備ができない（{}）ので止める", self.check);
-                forward(libc::SIGTERM);
-                self.gave_up = Some(now);
+                let why = format!("15分たっても準備ができない（{}）", self.check);
+                self.give_up(&why);
             }
             None if now >= self.next => {
                 let mut command = Command::new("sh");
@@ -203,12 +217,9 @@ impl Ready {
 /// children now.
 fn children_besides(except: Option<i32>) -> bool {
     let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return true };
-    tasks.flatten().any(|t| {
-        std::fs::read_to_string(t.path().join("children"))
-            .unwrap_or_default()
-            .split_whitespace()
-            .filter_map(|p| p.parse::<i32>().ok())
-            .any(|p| Some(p) != except)
+    tasks.flatten().any(|t| match std::fs::read_to_string(t.path().join("children")) {
+        Err(_) => true, // unreadable: assume there is one
+        Ok(c) => c.split_whitespace().filter_map(|p| p.parse::<i32>().ok()).any(|p| Some(p) != except),
     })
 }
 
@@ -397,10 +408,13 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     };
     let main_pid = main_proc.id() as i32;
     std::mem::forget(main_proc); // reaped below with waitpid(-1), like every adopted orphan
-    if ready.as_ref().is_some_and(|r| r.check.trim().is_empty() && r.say_ready()) {
+    if ready.as_mut().is_some_and(|r| r.check.trim().is_empty() && r.say_ready()) {
         ready = None;
     }
     let mut code: Option<i32> = None;
+    // A check that passed, judged once everything ended meanwhile is collected: a server that
+    // died is not counted alive as a zombie not yet reaped.
+    let mut passed = false;
     loop {
         let mut status = 0;
         // SAFETY: waitpid with a valid out-pointer.
@@ -417,17 +431,21 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
                 code = st.code().or_else(|| st.signal().map(|s| 128 + s));
                 if code != Some(0) {
                     // The command failed before its server was ready: whatever it left is no server.
-                    if let Some(mut r) = ready.take() {
-                        r.cut();
+                    if let Some(r) = ready.as_mut() {
+                        r.give_up("準備ができる前に起こすコマンドが失敗した");
                     }
                 }
-            } else if ready.as_mut().is_some_and(|r| {
-                // A check that passed while no server is left found some other one on that port.
-                r.reaped(pid, status) && (code.is_none() || children_besides(None)) && r.say_ready()
-            }) {
-                ready = None;
+            } else if ready.as_mut().is_some_and(|r| r.reaped(pid, status)) {
+                passed = true;
             }
             continue; // there may be more to collect at once
+        }
+        if std::mem::take(&mut passed) {
+            // A check that passed while no server is left found some other one on that port.
+            let alive = code.is_none() || children_besides(None);
+            if ready.as_mut().is_some_and(|r| r.gave_up.is_none() && alive && r.say_ready()) {
+                ready = None;
+            }
         }
         if ready.as_mut().is_some_and(|r| !r.tend(&set, code.is_some())) {
             ready = None;

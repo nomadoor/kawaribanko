@@ -1156,8 +1156,12 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             ensure_daemon();
             let release = json!([&me, "__comfy-free", "--host", &host, "--port", port.to_string()]);
             // A ComfyUI of kwb serve is a holder already, let go by stopping it.
-            let holder = match uses {
-                Some(name) => name,
+            let holder = match uses.filter(|u| !u.is_empty()) {
+                Some(name) => {
+                    // This address is the server of that job now; an old registration of it goes.
+                    try_post("/holders", &json!({"name": holder, "release": null}));
+                    name
+                }
                 None if try_post("/holders", &json!({"name": holder, "release": release})) => holder,
                 None => {
                     // An old daemon, or the name taken by a server of kwb serve: the generation
