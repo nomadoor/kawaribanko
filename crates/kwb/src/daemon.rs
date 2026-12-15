@@ -40,6 +40,8 @@ use crate::store::{random_hex, Job, Store, MAX_ETA};
 const AGING_S: f64 = 600.0;
 const EMPTY_SCANS_TO_END: u32 = 2;
 const KEEP_LOGS_DAYS: f64 = 14.0;
+/// VRAM (MiB) a job may leave held after it before the one who queued it is told.
+const LEFT_MIB: i64 = 1024;
 
 // --- places -----------------------------------------------------------------------------------
 
@@ -350,6 +352,12 @@ pub struct Core {
     procs: HashMap<i64, Child>,
     exit_codes: HashMap<i64, i32>,
     empty_scans: HashMap<i64, u32>,
+    /// When each job was first found with no process left (monotonic).
+    gone_at: HashMap<i64, f64>,
+    /// The lowest VRAM read while each job ran (MiB).
+    vram_low: HashMap<i64, i64>,
+    /// A quiet reading came after our last job ended (or our own load hides it): the next may go.
+    looked: bool,
     sample: Option<Sample>,
     /// The number of the last reading given to the detector.
     fed: u64,
@@ -382,6 +390,9 @@ impl Core {
             procs: HashMap::new(),
             exit_codes: HashMap::new(),
             empty_scans: HashMap::new(),
+            gone_at: HashMap::new(),
+            vram_low: HashMap::new(),
+            looked: true,
             progress_seen: Default::default(),
             progress_pace: Default::default(),
             sample: None,
@@ -416,12 +427,17 @@ impl Core {
         if let Some(u) = uses {
             holder_name(u)?;
         }
+        let serve = opt_str(body, "serve")?.filter(|n| !n.is_empty());
+        let ready = opt_str(body, "ready")?.filter(|r| !r.trim().is_empty());
+        if let Some(n) = serve {
+            holder_name(n)?;
+        }
         let submit_id = opt_str(body, "submit_id")?.filter(|s| !s.is_empty());
         let texts = cmd
             .iter()
             .map(String::as_str)
             .chain(env.iter().flat_map(|(k, v)| [k.as_str(), v.as_str().unwrap_or("")]))
-            .chain([cwd, label, key, session].into_iter().flatten());
+            .chain([cwd, label, key, session, serve, ready].into_iter().flatten());
         if texts.into_iter().any(|t| t.contains('\0')) {
             return bad("NUL characters are not allowed");
         }
@@ -442,14 +458,23 @@ impl Core {
                 return bad(format!("no job #{a} to come after"));
             }
         }
+        if let Some(n) = serve {
+            let same = self
+                .store
+                .ids("SELECT id FROM jobs WHERE serve=? AND state IN ('queued','starting','running','serving')", [n])?;
+            if let Some(other) = same.first() {
+                return bad(format!("{n} is already #{other}"));
+            }
+        }
         let joined = cmd.join(" ");
         let key = key.filter(|k| !k.is_empty()).or(label.filter(|l| !l.is_empty())).unwrap_or(&joined);
         let cwd = cwd.filter(|c| !c.is_empty()).unwrap_or("/");
-        let light = truthy(body.get("light"));
+        // Bringing a server up loads its models: never beside another job.
+        let light = truthy(body.get("light")) && serve.is_none();
         let id = self.store.tx(|s| {
             s.exec(
                 "INSERT INTO jobs(submit_id, token, label, key, cmd, cwd, env, session, light, after, eta_declared,
-                 uses, state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
+                 uses, serve, ready, state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
                 params![
                     submit_id,
                     random_hex(16),
@@ -463,6 +488,8 @@ impl Core {
                     after,
                     eta,
                     uses,
+                    serve,
+                    ready,
                     now()
                 ],
             )?;
@@ -493,6 +520,8 @@ impl Core {
             cancel: j.cancel,
             log: j.log,
             reason: j.reason,
+            serve: j.serve,
+            vram_left: j.vram_left,
         }))
     }
 
@@ -513,8 +542,8 @@ impl Core {
                 Ok("cancelled")
             }
             // The caller only wanted it out of the queue; it has started.
-            "starting" | "running" if if_queued => Ok("running"),
-            "starting" | "running" => {
+            "starting" | "running" | "serving" if if_queued => Ok("running"),
+            "starting" | "running" | "serving" => {
                 self.store.exec(
                     "UPDATE jobs SET cancel=MAX(cancel, ?), reason=COALESCE(reason, ?) WHERE id=?",
                     params![if force { 2 } else { 1 }, reason, id],
@@ -576,6 +605,17 @@ impl Core {
         self.cfg.home.join("logs").join(format!("{id}.exit"))
     }
 
+    /// What lets a server of `kwb serve` go: stopping job `id`, through this daemon (the release
+    /// runs with the next job's environment, which may name no home or another).
+    fn serve_release(&self, id: i64) -> Vec<String> {
+        vec![crate::cli::me(), "__unserve".into(), id.to_string(), self.cfg.home.to_string_lossy().into_owned()]
+    }
+
+    /// Where the supervisor of a `kwb serve` job says its server is ready.
+    fn ready_file(&self, id: i64) -> PathBuf {
+        self.cfg.home.join("logs").join(format!("{id}.ready"))
+    }
+
     fn recorded_exit(&self, id: i64) -> Option<i32> {
         std::fs::read_to_string(self.exit_file(id)).ok()?.trim().parse().ok()
     }
@@ -609,6 +649,12 @@ impl Core {
         if !release.is_empty() {
             env.push((crate::shim::RELEASE_ENV.into(), json!(release).to_string()));
         }
+        if job.serve.is_some() {
+            let file = self.ready_file(id);
+            let _ = std::fs::remove_file(&file);
+            env.push((crate::shim::READY_FILE_ENV.into(), file.to_string_lossy().into_owned()));
+            env.push((crate::shim::READY_ENV.into(), job.ready.clone().unwrap_or_default()));
+        }
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
@@ -635,7 +681,7 @@ impl Core {
                     )?;
                     s.bump_version()
                 })?;
-                self.job_ended();
+                self.job_ended(mono());
             }
         }
         Ok(())
@@ -674,9 +720,12 @@ impl Core {
         command.spawn()
     }
 
-    /// Match active jobs with reality; a job ends when none of its processes is left.
-    fn reconcile(&mut self) -> Result<()> {
-        for job in self.store.jobs("WHERE state IN ('starting','running')", [])? {
+    /// Match active jobs with reality; a job ends when none of its processes is left. A server
+    /// started with `kwb serve` gives its turn back once ready and becomes a holder; it ends, and
+    /// stops being one, when its processes are gone. Returns the jobs that ended.
+    fn reconcile(&mut self) -> Result<Vec<Ended>> {
+        let mut ended = Vec::new();
+        for job in self.store.jobs("WHERE state IN ('starting','running','serving')", [])? {
             let id = job.id;
             if let Some(child) = self.procs.get_mut(&id) {
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.exit_codes.entry(id) {
@@ -687,9 +736,13 @@ impl Core {
             }
             if self.leader_alive(&job) || !job_processes(&job.token).is_empty() {
                 self.empty_scans.insert(id, 0);
+                self.gone_at.remove(&id);
                 if job.state == "starting" {
                     // Launched before a crash: it is running.
                     self.store.exec("UPDATE jobs SET state='running', env='{}' WHERE id=?", [id])?;
+                }
+                if job.state != "serving" && job.serve.is_some() && self.ready_file(id).exists() {
+                    self.now_serving(&job)?;
                 }
                 if job.cancel != 0 {
                     self.terminate(id)?;
@@ -697,6 +750,7 @@ impl Core {
                 continue;
             }
             // A child may be forking a grandchild just as we scan; one empty scan is not enough.
+            let gone = *self.gone_at.entry(id).or_insert_with(mono);
             let scans = self.empty_scans.entry(id).or_insert(0);
             *scans += 1;
             if *scans < EMPTY_SCANS_TO_END {
@@ -704,14 +758,13 @@ impl Core {
             }
             // From the supervisor; survives a daemon restart.
             let code = self.recorded_exit(id).or_else(|| self.exit_codes.get(&id).copied());
-            let state = if job.cancel != 0 {
-                "cancelled"
-            } else {
-                match code {
-                    Some(0) => "done",
-                    Some(_) => "failed",
-                    None => "lost", // the supervisor itself was killed: result unknown
-                }
+            let state = match code {
+                // A server ends when it is let go: that is how it is meant to end.
+                _ if job.state == "serving" && job.cancel != 0 => "done",
+                _ if job.cancel != 0 => "cancelled",
+                Some(0) => "done",
+                Some(_) => "failed",
+                None => "lost", // the supervisor itself was killed: result unknown
             };
             self.store.tx(|s| {
                 s.exec(
@@ -721,12 +774,55 @@ impl Core {
                 s.bump_version()
             })?;
             let _ = std::fs::remove_file(self.exit_file(id)); // the result is in the database now
+            let _ = std::fs::remove_file(self.ready_file(id));
+            if let Some(name) = &job.serve {
+                if self.holders()?.get(name) == Some(&self.serve_release(id)) {
+                    self.drop_holder(name)?;
+                }
+            }
             if let Some(mut child) = self.procs.remove(&id) {
                 let _ = child.try_wait();
             }
             self.exit_codes.remove(&id);
             self.empty_scans.remove(&id);
-            self.job_ended();
+            self.gone_at.remove(&id);
+            let low = self.vram_low.remove(&id);
+            // A server or a job through one is meant to leave memory behind.
+            if job.state != "serving" && job.serve.is_none() && job.uses.is_none() {
+                ended.push(Ended { id, gone, low });
+            }
+            self.job_ended(gone);
+        }
+        Ok(ended)
+    }
+
+    /// The server is ready: it gives the turn back and is let go, by stopping it, before a job
+    /// that does not use it.
+    fn now_serving(&mut self, job: &Job) -> Result<()> {
+        let name = job.serve.clone().expect("only servers are served");
+        let mut all = self.holders()?;
+        all.insert(name, self.serve_release(job.id));
+        self.store.tx(|s| {
+            s.exec("UPDATE jobs SET state='serving' WHERE id=?", [job.id])?;
+            s.set_meta("holders", &json!(all))?;
+            s.bump_version()
+        })?;
+        let _ = std::fs::remove_file(self.ready_file(job.id));
+        self.vram_low.remove(&job.id);
+        self.job_ended(mono());
+        Ok(())
+    }
+
+    /// Tells whoever queued a job that ended when the card holds much more than at its lowest
+    /// while the job ran: something it started kept its memory. Only with a reading begun after
+    /// its processes were gone, and only when no other job of ours could hold that memory.
+    fn note_left(&mut self, ended: &[Ended], reading: &Reading, fresh: bool, alone: bool) -> Result<()> {
+        let now_mib = reading.sample.and_then(|s| s.mem_used).filter(|_| fresh && alone);
+        for e in ended {
+            let (Some(now_mib), Some(low)) = (now_mib, e.low) else { continue };
+            if reading.began >= e.gone && now_mib - low >= LEFT_MIB {
+                self.store.exec("UPDATE jobs SET vram_left=? WHERE id=?", params![now_mib - low, e.id])?;
+            }
         }
         Ok(())
     }
@@ -821,7 +917,7 @@ impl Core {
     fn dispatch(&mut self) -> Result<()> {
         let now = now();
         self.drop_orphans(now)?;
-        if self.store.hold()? || self.detector.state != GpuState::Free {
+        if self.store.hold()? || self.detector.state != GpuState::Free || !self.looked {
             return Ok(());
         }
         let (ids, mut rows, estimates) = self.ordered(now)?;
@@ -842,18 +938,24 @@ impl Core {
         Ok(())
     }
 
-    fn job_ended(&mut self) {
-        self.last_end = mono();
+    /// `at`: when its processes were found gone (monotonic). Nothing new starts until a reading
+    /// begun after that is quiet.
+    fn job_ended(&mut self, at: f64) {
+        self.last_end = self.last_end.max(at);
+        self.looked = false;
     }
 
     /// Each reading counts once, and a reading begun before our last job ended does not count as
-    /// quiet after it: the detector counts readings, not ticks.
+    /// quiet after it: the detector counts readings, not ticks. The first one after a job ended
+    /// decides whether the next may start: power left on means the job's work goes on outside it.
     fn feed(&mut self, reading: Reading, running: bool) {
         if mono() - reading.finished > self.cfg.stale_after {
             self.detector.feed(None, running);
         } else if reading.number != self.fed && reading.began >= self.last_end {
             self.fed = reading.number;
             self.detector.feed(reading.sample, running);
+            // Under our own load nothing can be seen; the jobs beside it go on as before.
+            self.looked = running || reading.sample.is_some_and(|s| self.detector.quiet(&s));
         }
     }
 
@@ -861,12 +963,20 @@ impl Core {
     /// `latest` gives the newest GPU reading; it is asked only after the jobs are matched, so the
     /// decision uses the reading of this moment, not one from before a slow round.
     pub fn step(&mut self, latest: impl Fn() -> Reading) -> Result<()> {
-        self.reconcile()?;
+        let ended = self.reconcile()?;
         self.reconciled = true;
         let reading = latest();
         let fresh = mono() - reading.finished <= self.cfg.stale_after;
-        let running = !self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running')", [])?.is_empty();
+        let active = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running')", [])?;
+        let running = !active.is_empty();
         self.sample = if fresh { reading.sample } else { None };
+        self.note_left(&ended, &reading, fresh, !running)?;
+        if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
+            for id in &active {
+                let low = self.vram_low.entry(*id).or_insert(mib);
+                *low = (*low).min(mib);
+            }
+        }
         self.feed(reading, running);
         self.dispatch()?;
         self.tidy()
@@ -988,6 +1098,12 @@ impl Core {
             }
             Some(_) => return bad("release must be a non-empty list of strings, or null"),
         }
+        Ok(self.store.set_meta("holders", &json!(all))?)
+    }
+
+    fn drop_holder(&mut self, name: &str) -> Result<()> {
+        let mut all = self.holders()?;
+        all.remove(name);
         Ok(self.store.set_meta("holders", &json!(all))?)
     }
 
@@ -1113,7 +1229,7 @@ impl Core {
         }
         let recent = self
             .store
-            .jobs("WHERE state NOT IN ('queued','starting','running') ORDER BY ended_at DESC LIMIT 5", [])?
+            .jobs("WHERE state NOT IN ('queued','starting','running','serving') ORDER BY ended_at DESC LIMIT 5", [])?
             .iter()
             .map(|j| Self::view(j, Estimate::unknown()))
             .collect();
@@ -1132,12 +1248,18 @@ impl Core {
             running,
             queue,
             recent,
+            serving: self
+                .store
+                .jobs("WHERE state='serving' ORDER BY started_at", [])?
+                .iter()
+                .map(|j| Self::view(j, Estimate::unknown()))
+                .collect(),
         })
     }
 
     pub fn own_pids(&self) -> Result<HashSet<i32>> {
         let mut pids = HashSet::new();
-        for job in self.store.jobs("WHERE state IN ('starting','running')", [])? {
+        for job in self.store.jobs("WHERE state IN ('starting','running','serving')", [])? {
             pids.extend(job_processes(&job.token));
             if job.leader_alive_by_pid() {
                 let pid = job.pid.expect("alive means known") as i32;
@@ -1334,6 +1456,13 @@ impl Daemon {
     }
 }
 
+/// A job that ended in this round, for `note_left`.
+struct Ended {
+    id: i64,
+    gone: f64,
+    low: Option<i64>,
+}
+
 /// A holder's name: what `--uses` gives and `kwb holder` lists.
 fn holder_name(name: &str) -> Result<&str> {
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
@@ -1446,11 +1575,40 @@ mod tests {
         c.feed(reading(1, 0, None), false);
         c.feed(reading(2, 0, None), false);
         let began = mono();
-        c.job_ended();
+        c.job_ended(mono());
         for n in 3..=6 {
             c.feed(reading(n, 95, Some(began - 1.0)), false);
         }
         assert_eq!(c.detector.state, GpuState::Free);
+    }
+
+    #[test]
+    fn the_next_job_waits_for_one_quiet_reading_begun_after_the_last_one_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = core(dir.path());
+        c.feed(reading(1, 0, None), false);
+        c.feed(reading(2, 0, None), false);
+        let gone = mono();
+        c.job_ended(gone);
+        assert!(!c.looked);
+        c.feed(reading(3, 0, Some(gone - 1.0)), false); // begun while the job still ran
+        assert!(!c.looked);
+        // Its work went on outside it (a container it only followed): held, not yet "outside".
+        c.feed(reading(4, 95, Some(gone)), false);
+        assert!(!c.looked);
+        assert_eq!(c.detector.state, GpuState::Free);
+        c.feed(reading(5, 0, Some(gone)), false);
+        assert!(c.looked);
+    }
+
+    #[test]
+    fn under_our_own_load_the_jobs_beside_it_need_no_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = core(dir.path());
+        let gone = mono();
+        c.job_ended(gone);
+        c.feed(reading(1, 95, Some(gone)), true);
+        assert!(c.looked);
     }
 
     #[test]

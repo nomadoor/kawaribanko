@@ -167,6 +167,26 @@ class DaemonTest(unittest.TestCase):
         self.gpu.write_text("0,500,24564")
         until(lambda: self.state(a) == "done")
 
+    def test_work_a_job_leaves_running_holds_the_next(self):
+        # It only followed work that goes on elsewhere (a container): the card stays busy.
+        a = self.d.submit(["sh", "-c", f"sleep 0.3; echo 90,500,24564 > {self.gpu}"])
+        b = self.d.submit(["true"])
+        until(lambda: self.state(a) == "done")
+        time.sleep(0.5)
+        self.assertEqual(self.state(b), "queued")
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(b) == "done")
+
+    def test_memory_a_job_leaves_held_is_told(self):
+        a = self.d.submit(["sh", "-c", f"sleep 0.4; echo 0,16000,24564 > {self.gpu}; sleep 0.3"])
+        until(lambda: self.state(a) == "done")
+        self.assertGreaterEqual(self.d.job(a)["vram_left"], 15000)
+        self.assertIn("増えたまま", self.kwb("show", str(a)).stdout)
+        self.gpu.write_text("0,500,24564")
+        b = self.d.submit(["sleep", "0.3"])
+        until(lambda: self.state(b) == "done")
+        self.assertIsNone(self.d.job(b)["vram_left"])
+
     def test_unreadable_gpu_keeps_jobs_waiting(self):
         self.gpu.write_text("none")
         until(lambda: self.d.get("/status")["gpu"]["state"] == "unmeasurable")
@@ -1115,6 +1135,64 @@ class HolderTest(unittest.TestCase):
     def test_the_tcp_door_cannot_set_a_holder(self):
         r = self.d.call("POST", "/holders", {"name": "x", "release": ["true"]}, tcp=True)
         self.assertEqual(r, {"http_status": 403})
+
+
+class ServeTest(unittest.TestCase):
+    """`kwb serve`: a server comes up in turn, gives the turn back once ready and is a holder."""
+    tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.up = Path(self.tmp.name) / "up"
+
+    def serve(self, name="tts", ready=None, cmd=("sleep", "300")):
+        return self.d.submit(list(cmd), serve=name, ready=ready)
+
+    def state(self, job_id):
+        return self.d.job(job_id)["state"]
+
+    def test_it_holds_the_turn_until_ready_and_is_let_go_before_another_job(self):
+        s = self.serve(ready=f"test -f {self.up}")
+        b = self.d.submit(["true"])
+        until(lambda: self.state(s) == "running")
+        time.sleep(0.6)
+        self.assertEqual(self.state(b), "queued")  # still coming up
+        self.up.touch()
+        until(lambda: self.state(b) == "done", timeout=20)
+        self.assertEqual(self.state(s), "done")  # stopped to make room: its normal end
+        self.assertNotIn("tts", self.d.get("/holders"))
+        self.assertIn("tts を下ろす", Path(self.d.job(b)["log"]).read_text())
+
+    def test_a_job_through_it_keeps_it(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        self.assertIn("tts", self.d.get("/holders"))
+        self.assertEqual([j["id"] for j in self.d.get("/status")["serving"]], [s])
+        b = self.d.submit(["true"], uses="tts")
+        until(lambda: self.state(b) == "done")
+        self.assertEqual(self.state(s), "serving")
+
+    def test_a_server_that_ends_is_no_longer_a_holder(self):
+        s = self.serve(cmd=("sleep", "0.8"))
+        until(lambda: self.state(s) == "serving")
+        until(lambda: self.state(s) == "done")
+        self.assertNotIn("tts", self.d.get("/holders"))
+
+    def test_one_server_per_name(self):
+        self.serve()
+        r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="tts"))
+        self.assertEqual(r, {"http_status": 400})
+
+    def test_the_command_returns_once_it_is_up(self):
+        cli = subprocess.Popen([KWB, "serve", "tts", "--ready", f"test -f {self.up}", "--", "sleep", "300"],
+                               env=self.d.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)
+        self.assertIsNone(cli.poll())
+        self.up.touch()
+        out, err = cli.communicate(timeout=15)
+        self.assertEqual(cli.returncode, 0, err)
+        self.assertIn("tts が起きた", err)
 
 
 def windows_processes(marker, name="PING.EXE"):

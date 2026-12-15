@@ -14,6 +14,12 @@
 //! (a JSON list of `[name, argv]`): what holds the GPU loaded and idle lets go first. They run
 //! one by one, each cut off after a minute, and their failure does not stop the job.
 //!
+//! For a server started with `kwb serve`, the daemon also gives `KAWARIBANKO_READY_FILE` and the
+//! ready check `KAWARIBANKO_READY` (a shell command, maybe empty). The shim runs the check every
+//! second, each cut off after ten seconds, and writes the file once it succeeds (at once without
+//! a check): the daemon then takes the turn back and keeps the server as a holder. A server not
+//! ready after fifteen minutes is stopped.
+//!
 //! A Windows program (`blender.exe ...`) is run through `kwb-winrun.exe`, which keeps it and
 //! everything it starts in a Job Object: the shim sees only the WSL side of a Windows program,
 //! so without the helper it could neither wait for what Blender starts nor stop it.
@@ -65,6 +71,98 @@ pub const HELPER: &str = "kwb-winrun.exe";
 /// Where the daemon puts the release commands for the shim.
 pub const RELEASE_ENV: &str = "KAWARIBANKO_RELEASE";
 const RELEASE_LIMIT_MS: i64 = 60_000;
+
+/// Where the daemon wants to hear that a server is ready, and how to tell (see the top).
+pub const READY_FILE_ENV: &str = "KAWARIBANKO_READY_FILE";
+pub const READY_ENV: &str = "KAWARIBANKO_READY";
+const READY_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
+const READY_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
+const READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The ready check of a server still coming up.
+struct Ready {
+    file: String,
+    check: String,
+    since: std::time::Instant,
+    next: std::time::Instant,
+    /// The check running now: its pid (also its group) and when it started.
+    running: Option<(i32, std::time::Instant)>,
+}
+
+impl Ready {
+    fn from_env() -> Option<Ready> {
+        let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
+        let now = std::time::Instant::now();
+        Some(Ready { file, check: std::env::var(READY_ENV).unwrap_or_default(), since: now, next: now, running: None })
+    }
+
+    fn say_ready(&self) {
+        if std::fs::write(&self.file, b"").is_ok() {
+            println!("kawaribanko: 準備ができた。順番を返して居座りになる");
+        }
+    }
+
+    /// Between waits: start the next check, or cut one that hangs. False once it gave up.
+    fn tend(&mut self, set: &libc::sigset_t) -> bool {
+        let now = std::time::Instant::now();
+        match self.running {
+            Some((pid, started)) if now - started > READY_CHECK_LIMIT => {
+                // SAFETY: kill on the group this shim made for the check; it is reaped by the loop.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+                self.running = None;
+                self.next = now + READY_EVERY;
+            }
+            Some(_) => {}
+            None if now - self.since > READY_LIMIT => {
+                eprintln!("kawaribanko: 15分たっても準備ができない（{}）ので止める", self.check);
+                forward(libc::SIGTERM);
+                return false;
+            }
+            None if now >= self.next => {
+                let mut command = Command::new("sh");
+                command
+                    .args(["-c", &self.check])
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                let mask = *set;
+                // SAFETY: sigprocmask and setpgid are async-signal-safe.
+                unsafe {
+                    command.pre_exec(move || {
+                        if libc::sigprocmask(libc::SIG_UNBLOCK, &mask, std::ptr::null_mut()) != 0
+                            || libc::setpgid(0, 0) != 0
+                        {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                match command.spawn() {
+                    Ok(child) => {
+                        self.running = Some((child.id() as i32, now));
+                        std::mem::forget(child); // reaped by the loop with waitpid(-1)
+                    }
+                    Err(e) => {
+                        eprintln!("kawaribanko: 準備の確かめを起こせない: {e}");
+                        self.next = now + READY_EVERY;
+                    }
+                }
+            }
+            None => {}
+        }
+        true
+    }
+
+    /// A process the loop reaped: true when it was the check and it said ready.
+    fn reaped(&mut self, pid: i32, status: i32) -> bool {
+        if self.running.is_some_and(|(p, _)| p == pid) {
+            self.running = None;
+            self.next = std::time::Instant::now() + READY_EVERY;
+            return std::process::ExitStatus::from_raw(status).success();
+        }
+        false
+    }
+}
 
 /// Runs each release command to its end or its limit. A stop signal ends the waiting and is
 /// returned, so the job is not started.
@@ -228,9 +326,10 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
         write_exit(&exit_file, 128 + sig);
         return 128 + sig;
     }
+    let mut ready = Ready::from_env();
     let cmd = through_helper(cmd, find_helper().as_deref(), windows_name);
     let mut command = Command::new(&cmd[0]);
-    command.args(&cmd[1..]).env_remove(RELEASE_ENV);
+    command.args(&cmd[1..]).env_remove(RELEASE_ENV).env_remove(READY_FILE_ENV).env_remove(READY_ENV);
     // SAFETY: sigprocmask is async-signal-safe; the set lives on this stack until spawn returns.
     unsafe {
         command.pre_exec(move || {
@@ -250,6 +349,9 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     };
     let main_pid = main_proc.id() as i32;
     std::mem::forget(main_proc); // reaped below with waitpid(-1), like every adopted orphan
+    if ready.as_ref().is_some_and(|r| r.check.trim().is_empty()) {
+        ready.take().expect("checked").say_ready();
+    }
     let mut code: Option<i32> = None;
     loop {
         let mut status = 0;
@@ -265,8 +367,19 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             if pid == main_pid {
                 let st = std::process::ExitStatus::from_raw(status);
                 code = st.code().or_else(|| st.signal().map(|s| 128 + s));
+            } else if ready.as_mut().is_some_and(|r| r.reaped(pid, status)) {
+                ready.take().expect("checked").say_ready();
             }
             continue; // there may be more to collect at once
+        }
+        if code.is_some() {
+            // The server ended before it was ready: a check still running goes with it.
+            if let Some((pid, _)) = ready.take().and_then(|r| r.running) {
+                // SAFETY: kill on the group this shim made for the check.
+                unsafe { libc::killpg(pid, libc::SIGKILL) };
+            }
+        } else if ready.as_mut().is_some_and(|r| !r.tend(&set)) {
+            ready = None;
         }
         if let Some(sig) = take_signal(&set, 50) {
             forward(sig); // the whole tree, not only direct children

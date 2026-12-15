@@ -32,6 +32,7 @@ fn main() {
         Some("__shim") => shim::main(&args[2..]),
         Some("__comfy") => comfy::main(&args[2..]),
         Some("__comfy-free") => comfy::free_main(&args[2..]),
+        Some("__unserve") => cli::unserve(&args[2..]),
         Some("hook") => hook::main(),
         Some("line") => line::main(),
         _ => cli::main(args),
