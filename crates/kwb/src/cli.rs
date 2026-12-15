@@ -109,6 +109,9 @@ enum Cmd {
         wait_limit: Option<f64>,
         #[arg(long)]
         submit_id: Option<String>,
+        /// kwb serve で起こしたComfyUIなら、その名前。そのサーバーは下ろさずに使い、居座りの登録もしない
+        #[arg(long)]
+        uses: Option<String>,
     },
     /// サーバーを順番が来てから起こし、準備ができたら順番を返して居座りにする。
     /// ほかの作業の前には止めて下ろす（--uses NAME の作業の前は下ろさない）
@@ -870,7 +873,7 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
     // Stopped.
     if cancel_while_queued {
         // The daemon decides under its lock whether it is still waiting.
-        let body = json!({"reason": "並べた kwb run が待っているあいだに止められた", "if_queued": true});
+        let body = json!({"reason": "並べたコマンドが待っているあいだに止められた", "if_queued": true});
         if let Ok(r) = call::<Value>("POST", &format!("/jobs/{id}/cancel"), Some(&body)) {
             if r.get("result").and_then(Value::as_str) == Some("cancelled") {
                 eprintln!("\nkawaribanko: 待っていた #{id} を取り消した");
@@ -1045,7 +1048,11 @@ fn cmd_show(id: i64, as_json: bool) -> i32 {
         println!(
             "  かかった時間: {}{}",
             human(Some(end - started)),
-            if j.ended_at.is_none() { "（走っている）" } else { "" }
+            match (j.ended_at, j.state.as_str()) {
+                (None, "serving") => "（居座っている）",
+                (None, _) => "（走っている）",
+                _ => "",
+            }
         );
     }
     println!("  コマンド: {}", j.cmd.join(" "));
@@ -1094,21 +1101,27 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
     std::env::set_var("KAWARIBANKO_HOME", home); // one thread yet
     let began = Instant::now();
     let mut force = false;
+    // The daemon may be restarting: it is asked again until the time is up.
+    let mut asked = false;
     loop {
-        let body = json!({"reason": "ほかの作業のために下ろした", "force": force});
-        if call::<Value>("POST", &format!("/jobs/{id}/cancel"), Some(&body)).is_err() {
-            eprintln!("kawaribanko: 窓口に届かず、#{id} を下ろせなかった");
-            return 1;
-        }
         let deadline = began + Duration::from_secs(if force { 55 } else { 30 });
         while Instant::now() < deadline {
+            if !asked {
+                let body = json!({"reason": "ほかの作業のために下ろした", "force": force});
+                asked = call::<Value>("POST", &format!("/jobs/{id}/cancel"), Some(&body)).is_ok();
+            }
             match call::<JobDetail>("GET", &format!("/jobs/{id}"), None) {
                 Ok(j) if ACTIVE.contains(&j.state.as_str()) || j.state == "serving" => {}
                 Ok(_) => return 0,
-                Err(_) => return 1,
+                Err(_) => {}
             }
             std::thread::sleep(Duration::from_millis(250));
         }
+        if !asked {
+            eprintln!("kawaribanko: 窓口に届かず、#{id} を下ろせなかった");
+            return 1;
+        }
+        asked = false;
         if force {
             eprintln!("kawaribanko: #{id} が止まらない");
             return 1;
@@ -1131,7 +1144,7 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             let serve = Some((name, ready));
             cmd_run(label, key, None, false, after, detach, false, wait_limit, submit_id, None, serve, cmd)
         }
-        Cmd::Comfy { workflow, port, host, label, key, eta, after, detach, quiet, wait_limit, submit_id } => {
+        Cmd::Comfy { workflow, port, host, label, key, eta, after, detach, quiet, wait_limit, submit_id, uses } => {
             let path = std::fs::canonicalize(&workflow)
                 .unwrap_or_else(|e| fail(format!("kawaribanko: {workflow} を読めない: {e}")));
             let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
@@ -1142,12 +1155,19 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             let holder = format!("ComfyUI {place}:{port}");
             ensure_daemon();
             let release = json!([&me, "__comfy-free", "--host", &host, "--port", port.to_string()]);
-            if !try_post("/holders", &json!({"name": holder, "release": release})) {
-                // A daemon from before holders: the generation still goes, its models stay loaded.
-                eprintln!(
-                    "kawaribanko: 窓口が古く、このComfyUIを居座りとして登録できない。窓口を起こし直すと登録できる"
-                );
-            }
+            // A ComfyUI of kwb serve is a holder already, let go by stopping it.
+            let holder = match uses {
+                Some(name) => name,
+                None if try_post("/holders", &json!({"name": holder, "release": release})) => holder,
+                None => {
+                    // An old daemon, or the name taken by a server of kwb serve: the generation
+                    // still goes, its models stay loaded.
+                    eprintln!(
+                        "kawaribanko: このComfyUIを居座りとして登録できなかった（窓口が古いか、同じ名前の kwb serve がある）"
+                    );
+                    holder
+                }
+            };
             let cmd = vec![
                 me,
                 "__comfy".into(),

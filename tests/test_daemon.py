@@ -1169,13 +1169,23 @@ class StreamTest(unittest.TestCase):
         for n in range(3):  # at different moments within a tick
             self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
             time.sleep(0.5 + 0.07 * n)
-            a = self.d.submit(["sh", "-c", f"sleep 0.6; echo '0, 16000, 24564, 10.0, 300.0' > {self.gpu}; "
+            a = self.d.submit(["sh", "-c", f"sleep 0.6; {self.put('0, 16000, 24564, 10.0, 300.0')}; "
                                            f"sleep 0.{n + 1}"])
             until(lambda: self.d.job(a)["state"] == "done", timeout=20)
             self.assertGreaterEqual(self.d.job(a)["vram_left"] or 0, 15000, f"try {n}")
 
+    def put(self, line):
+        """A shell command that changes the reading at once: the fake nvidia-smi never reads a
+        half-written file."""
+        return f"echo '{line}' > {self.gpu}.new && mv {self.gpu}.new {self.gpu}"
+
+    def test_memory_a_job_takes_at_once_and_leaves_held_is_told(self):
+        a = self.d.submit(["sh", "-c", f"{self.put('0, 16000, 24564, 10.0, 300.0')}; sleep 0.5"])
+        until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+        self.assertGreaterEqual(self.d.job(a)["vram_left"] or 0, 15000)
+
     def test_work_a_job_leaves_running_holds_the_next(self):
-        a = self.d.submit(["sh", "-c", f"sleep 0.6; echo '90, 500, 24564, 200.0, 300.0' > {self.gpu}"])
+        a = self.d.submit(["sh", "-c", f"sleep 0.6; {self.put('90, 500, 24564, 200.0, 300.0')}"])
         b = self.d.submit(["true"])
         until(lambda: self.d.job(a)["state"] == "done", timeout=20)
         time.sleep(1.0)
@@ -1245,6 +1255,37 @@ class ServeTest(unittest.TestCase):
         b = self.d.submit(["true"], uses="tts", after=s)
         until(lambda: self.state(b) == "done")
         self.assertEqual(self.state(s), "serving")
+
+    def test_one_that_never_comes_up_has_failed_whatever_it_returned(self):
+        s = self.serve(ready="false", cmd=("sh", "-c", "sleep 1 & exit 0"))
+        b = self.d.submit(["true"], after=s)
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
+        self.assertEqual(self.state(s), "failed")
+        self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+        until(lambda: self.state(b) != "queued")
+        self.assertNotEqual(self.state(b), "done")
+
+    def test_a_check_that_passes_after_the_server_failed_does_not_make_it_ready(self):
+        # Another server on the port would answer; this one has already failed.
+        s = self.serve(ready="sleep 0.5", cmd=("false",))
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
+        self.assertEqual(self.state(s), "failed")
+        self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+
+    def test_a_server_let_go_ended_well(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        b = self.d.submit(["true"])
+        until(lambda: self.state(b) == "done", timeout=20)
+        self.assertEqual((self.state(s), self.d.job(s)["exit_code"]), ("done", 0))
+
+    def test_its_name_cannot_be_changed_or_taken_away_as_a_holder(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        for release in (None, ["true"]):
+            r = self.d.post("/holders", {"name": "tts", "release": release})
+            self.assertEqual(r.get("http_status"), 400, r)
+        self.assertIn("__unserve", self.d.get("/holders")["tts"])
 
     def test_one_stopped_while_coming_up_is_cancelled_not_served(self):
         s = self.serve(ready=f"test -f {self.up}")

@@ -352,10 +352,12 @@ pub struct Core {
     procs: HashMap<i64, Child>,
     exit_codes: HashMap<i64, i32>,
     empty_scans: HashMap<i64, u32>,
-    /// When each job was first found with no process left (monotonic).
-    gone_at: HashMap<i64, f64>,
-    /// The lowest VRAM read while each job ran (MiB).
+    /// When a job's processes were first found gone, and whether it had been told to stop by then.
+    gone_at: HashMap<i64, (f64, bool)>,
+    /// The lowest VRAM read while each job ran (MiB), for a job that ran alone.
     vram_low: HashMap<i64, i64>,
+    /// Jobs that ran beside another of ours: what is left after them may be the other's.
+    crowded: HashSet<i64>,
     /// A quiet reading came after our last job ended (or our own load hides it): the next may go.
     looked: bool,
     sample: Option<Sample>,
@@ -392,6 +394,7 @@ impl Core {
             empty_scans: HashMap::new(),
             gone_at: HashMap::new(),
             vram_low: HashMap::new(),
+            crowded: HashSet::new(),
             looked: true,
             progress_seen: Default::default(),
             progress_pace: Default::default(),
@@ -465,7 +468,7 @@ impl Core {
             if let Some(other) = same.first() {
                 return bad(format!("{n} is already #{other}"));
             }
-            if self.holders()?.contains_key(n) {
+            if self.registered()?.contains_key(n) {
                 return bad(format!("{n} is already a holder (kwb holder {n} --remove first)"));
             }
         }
@@ -627,6 +630,10 @@ impl Core {
         let id = job.id;
         let log = self.cfg.home.join("logs").join(format!("{id}.log"));
         let log_text = log.to_string_lossy().into_owned();
+        // From the reading before it starts: a job may fill the card before the next one.
+        if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
+            self.vram_low.insert(id, mib);
+        }
         // Written before launch: a crash right after leaves "starting" with the token known.
         self.store.tx(|s| {
             s.exec("UPDATE jobs SET state='starting', started_at=?, log=? WHERE id=?", params![now(), log_text, id])?;
@@ -752,7 +759,8 @@ impl Core {
                 continue;
             }
             // A child may be forking a grandchild just as we scan; one empty scan is not enough.
-            let gone = *self.gone_at.entry(id).or_insert_with(mono);
+            // A stop asked after this comes too late to stop anything.
+            let (gone, told) = *self.gone_at.entry(id).or_insert_with(|| (mono(), job.cancel != 0));
             let scans = self.empty_scans.entry(id).or_insert(0);
             *scans += 1;
             if *scans < EMPTY_SCANS_TO_END {
@@ -762,34 +770,35 @@ impl Core {
             // tells what the job left behind, and the next job's look is that same reading.
             let reading = latest();
             let fresh = mono() - reading.finished <= self.cfg.stale_after;
-            if fresh && reading.began < gone && mono() - gone < 10.0 {
+            // A server let go is followed by the job that let it go, already started: no look.
+            if job.state != "serving" && fresh && reading.began < gone && mono() - gone < 10.0 {
                 continue;
             }
             let vram_left = self.left_behind(&job, &reading, fresh && reading.began >= gone)?;
             // From the supervisor; survives a daemon restart.
             let code = self.recorded_exit(id).or_else(|| self.exit_codes.get(&id).copied());
-            let state = match code {
+            let (state, why) = match code {
                 // A server ends when it is let go: that is how it is meant to end.
-                _ if job.state == "serving" && job.cancel != 0 => "done",
-                _ if job.cancel != 0 => "cancelled",
-                Some(0) => "done",
-                Some(_) => "failed",
-                None => "lost", // the supervisor itself was killed: result unknown
+                _ if job.state == "serving" && told => ("done", None),
+                _ if told => ("cancelled", None),
+                // Whatever its command returned, a server that never came up did not do its work.
+                _ if job.serve.is_some() && job.state != "serving" => ("failed", Some("準備ができる前に終わった")),
+                Some(0) => ("done", None),
+                Some(_) => ("failed", None),
+                None => ("lost", None), // the supervisor itself was killed: result unknown
             };
+            // Stopped is how a server is let go; its signal is no failure to report.
+            let code = if job.state == "serving" && told { Some(0) } else { code };
             self.store.tx(|s| {
                 s.exec(
-                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?, env='{}' WHERE id=?",
-                    params![state, code, now(), vram_left, id],
+                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?, reason=COALESCE(?, reason),
+                     env='{}' WHERE id=?",
+                    params![state, code, now(), vram_left, why, id],
                 )?;
                 s.bump_version()
             })?;
             let _ = std::fs::remove_file(self.exit_file(id)); // the result is in the database now
             let _ = std::fs::remove_file(self.ready_file(id));
-            if let Some(name) = &job.serve {
-                if self.holders()?.get(name) == Some(&self.serve_release(id)) {
-                    self.drop_holder(name)?;
-                }
-            }
             if let Some(mut child) = self.procs.remove(&id) {
                 let _ = child.try_wait();
             }
@@ -797,6 +806,7 @@ impl Core {
             self.empty_scans.remove(&id);
             self.gone_at.remove(&id);
             self.vram_low.remove(&id);
+            self.crowded.remove(&id);
             self.job_ended(gone);
         }
         Ok(())
@@ -805,13 +815,9 @@ impl Core {
     /// The server is ready: it gives the turn back and is let go, by stopping it, before a job
     /// that does not use it.
     fn now_serving(&mut self, job: &Job) -> Result<()> {
-        let name = job.serve.clone().expect("only servers are served");
-        let mut all = self.holders()?;
-        all.insert(name, self.serve_release(job.id));
         self.store.tx(|s| {
             // The time to come up, not the time it stayed up, is what the next one is estimated by.
             s.exec("UPDATE jobs SET state='serving', ready_at=? WHERE id=?", params![now(), job.id])?;
-            s.set_meta("holders", &json!(all))?;
             s.bump_version()
         })?;
         let _ = std::fs::remove_file(self.ready_file(job.id));
@@ -825,7 +831,8 @@ impl Core {
     /// (`after`), and only when no other job of ours could hold that memory. A server, or a job
     /// through a holder, is meant to leave memory behind.
     fn left_behind(&self, job: &Job, reading: &Reading, after: bool) -> Result<Option<i64>> {
-        if !after || job.state == "serving" || job.serve.is_some() || job.uses.is_some() {
+        if !after || job.state == "serving" || job.serve.is_some() || job.uses.is_some() || self.crowded.contains(&job.id)
+        {
             return Ok(None);
         }
         let others =
@@ -987,6 +994,9 @@ impl Core {
         let active = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running')", [])?;
         let running = !active.is_empty();
         self.sample = if fresh { reading.sample } else { None };
+        if active.len() > 1 {
+            self.crowded.extend(&active);
+        }
         if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
             for id in &active {
                 let low = self.vram_low.entry(*id).or_insert(mib);
@@ -1095,14 +1105,30 @@ impl Core {
     /// Things that keep the GPU loaded while idle (a ComfyUI with its models, a model server),
     /// each with the command that lets go. Before a job starts, every holder it does not work
     /// through is let go, so it finds the VRAM free; a job through the same holder keeps it loaded.
+    /// The servers of `kwb serve` that are up are holders too, for as long as their job says so.
     pub fn holders(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut all = self.registered()?;
+        for job in self.store.jobs("WHERE state='serving' AND serve IS NOT NULL", [])? {
+            all.insert(job.serve.clone().expect("selected"), self.serve_release(job.id));
+        }
+        Ok(all)
+    }
+
+    /// The holders registered with `kwb holder` (or by `kwb comfy`).
+    fn registered(&self) -> Result<BTreeMap<String, Vec<String>>> {
         Ok(self.store.meta("holders")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
     }
 
     /// Adds or replaces a holder, or takes it away when `release` is null.
     pub fn set_holder(&mut self, body: &Map<String, Value>) -> Result<()> {
         let name = holder_name(opt_str(body, "name")?.unwrap_or(""))?.to_string();
-        let mut all = self.holders()?;
+        let server = self
+            .store
+            .ids("SELECT id FROM jobs WHERE serve=? AND state IN ('queued','starting','running','serving')", [&name])?;
+        if let Some(id) = server.first() {
+            return bad(format!("{name} is #{id} of kwb serve; it goes when that job ends"));
+        }
+        let mut all = self.registered()?;
         match body.get("release") {
             None | Some(Value::Null) => {
                 all.remove(&name);
@@ -1114,12 +1140,6 @@ impl Core {
             }
             Some(_) => return bad("release must be a non-empty list of strings, or null"),
         }
-        Ok(self.store.set_meta("holders", &json!(all))?)
-    }
-
-    fn drop_holder(&mut self, name: &str) -> Result<()> {
-        let mut all = self.holders()?;
-        all.remove(name);
         Ok(self.store.set_meta("holders", &json!(all))?)
     }
 

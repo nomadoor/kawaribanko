@@ -102,9 +102,17 @@ impl Ready {
         Some(Ready { file, check, since: now, next: now, running: None, gave_up: None })
     }
 
-    fn say_ready(&self) {
-        if std::fs::write(&self.file, b"").is_ok() {
-            println!("kawaribanko: 準備ができた。順番を返して居座りになる");
+    /// True once the daemon can hear it; a file that cannot be written leaves the checks going.
+    fn say_ready(&self) -> bool {
+        match std::fs::write(&self.file, b"") {
+            Ok(()) => {
+                println!("kawaribanko: 準備ができた。順番を返して居座りになる");
+                true
+            }
+            Err(e) => {
+                eprintln!("kawaribanko: 準備ができたことを窓口に伝えられない: {e}");
+                false
+            }
         }
     }
 
@@ -116,15 +124,20 @@ impl Ready {
         }
     }
 
-    /// Between waits: start the next check, or cut one that hangs. False once it is done with.
-    fn tend(&mut self, set: &libc::sigset_t) -> bool {
+    /// Between waits: start the next check, or cut one that hangs. False once there is no
+    /// server left to wait for (`main_done`: the command itself has ended).
+    fn tend(&mut self, set: &libc::sigset_t, main_done: bool) -> bool {
         let now = std::time::Instant::now();
         if let Some(at) = self.gave_up {
             if now - at > KILL_AFTER {
-                forward(libc::SIGKILL);
-                return false;
+                forward(libc::SIGKILL); // again each round: what forks meanwhile goes too
             }
             return true;
+        }
+        if main_done && !children_besides(self.running.map(|(p, _)| p)) {
+            eprintln!("kawaribanko: 準備ができる前にサーバーが終わった");
+            self.cut();
+            return false;
         }
         match self.running {
             Some((_, started)) if now - started > READY_CHECK_LIMIT => {
@@ -141,6 +154,9 @@ impl Ready {
                 let mut command = Command::new("sh");
                 command
                     .args(["-c", &self.check])
+                    .env_remove(RELEASE_ENV)
+                    .env_remove(READY_FILE_ENV)
+                    .env_remove(READY_ENV)
                     .stdin(std::process::Stdio::null())
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
@@ -183,6 +199,19 @@ impl Ready {
     }
 }
 
+/// Whether this shim has a child other than `except`: orphans it adopted count, being its
+/// children now.
+fn children_besides(except: Option<i32>) -> bool {
+    let Ok(tasks) = std::fs::read_dir("/proc/self/task") else { return true };
+    tasks.flatten().any(|t| {
+        std::fs::read_to_string(t.path().join("children"))
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|p| p.parse::<i32>().ok())
+            .any(|p| Some(p) != except)
+    })
+}
+
 /// Runs each release command to its end or its limit. A stop signal ends the waiting and is
 /// returned, so the job is not started.
 fn release_holders(set: &libc::sigset_t) -> Option<i32> {
@@ -191,7 +220,7 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
     for (name, argv) in list.into_iter().filter(|(_, a)| !a.is_empty()) {
         println!("kawaribanko: {name} を下ろす");
         let mut command = Command::new(&argv[0]);
-        command.args(&argv[1..]).env_remove(RELEASE_ENV);
+        command.args(&argv[1..]).env_remove(RELEASE_ENV).env_remove(READY_FILE_ENV).env_remove(READY_ENV);
         let mask = *set;
         // SAFETY: sigprocmask is async-signal-safe; the stop signals are blocked only for the shim.
         unsafe {
@@ -368,8 +397,8 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     };
     let main_pid = main_proc.id() as i32;
     std::mem::forget(main_proc); // reaped below with waitpid(-1), like every adopted orphan
-    if ready.as_ref().is_some_and(|r| r.check.trim().is_empty()) {
-        ready.take().expect("checked").say_ready();
+    if ready.as_ref().is_some_and(|r| r.check.trim().is_empty() && r.say_ready()) {
+        ready = None;
     }
     let mut code: Option<i32> = None;
     loop {
@@ -386,17 +415,26 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             if pid == main_pid {
                 let st = std::process::ExitStatus::from_raw(status);
                 code = st.code().or_else(|| st.signal().map(|s| 128 + s));
-            } else if ready.as_mut().is_some_and(|r| r.reaped(pid, status)) {
-                ready.take().expect("checked").say_ready();
+                if code != Some(0) {
+                    // The command failed before its server was ready: whatever it left is no server.
+                    if let Some(mut r) = ready.take() {
+                        r.cut();
+                    }
+                }
+            } else if ready.as_mut().is_some_and(|r| {
+                // A check that passed while no server is left found some other one on that port.
+                r.reaped(pid, status) && (code.is_none() || children_besides(None)) && r.say_ready()
+            }) {
+                ready = None;
             }
             continue; // there may be more to collect at once
         }
-        if ready.as_mut().is_some_and(|r| !r.tend(&set)) {
+        if ready.as_mut().is_some_and(|r| !r.tend(&set, code.is_some())) {
             ready = None;
         }
         if let Some(sig) = take_signal(&set, 50) {
-            forward(sig); // the whole tree, not only direct children
-                          // Stopped while coming up: never ready.
+            // The whole tree, not only direct children. Stopped while coming up: never ready.
+            forward(sig);
             if let Some(mut r) = ready.take() {
                 r.cut();
             }
