@@ -17,8 +17,10 @@
 //! For a server started with `kwb serve`, the daemon also gives `KAWARIBANKO_READY_FILE` and the
 //! ready check `KAWARIBANKO_READY` (a shell command, maybe empty). The shim runs the check every
 //! second, each cut off after ten seconds, and writes the file once it succeeds (at once without
-//! a check): the daemon then takes the turn back and keeps the server as a holder. A server not
-//! ready after fifteen minutes is stopped.
+//! a check): the daemon then takes the turn back and keeps the server as a holder. The check goes
+//! on after the command itself ends while what it started lives (a script that puts the server in
+//! the background). A server not ready after fifteen minutes is stopped (SIGTERM, then SIGKILL
+//! half a minute later); one stopped while coming up is never said to be ready.
 //!
 //! A Windows program (`blender.exe ...`) is run through `kwb-winrun.exe`, which keeps it and
 //! everything it starts in a Job Object: the shim sees only the WSL side of a Windows program,
@@ -78,6 +80,7 @@ pub const READY_ENV: &str = "KAWARIBANKO_READY";
 const READY_EVERY: std::time::Duration = std::time::Duration::from_secs(1);
 const READY_CHECK_LIMIT: std::time::Duration = std::time::Duration::from_secs(10);
 const READY_LIMIT: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+const KILL_AFTER: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// The ready check of a server still coming up.
 struct Ready {
@@ -87,13 +90,16 @@ struct Ready {
     next: std::time::Instant,
     /// The check running now: its pid (also its group) and when it started.
     running: Option<(i32, std::time::Instant)>,
+    /// When it gave up waiting and sent SIGTERM.
+    gave_up: Option<std::time::Instant>,
 }
 
 impl Ready {
     fn from_env() -> Option<Ready> {
         let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
         let now = std::time::Instant::now();
-        Some(Ready { file, check: std::env::var(READY_ENV).unwrap_or_default(), since: now, next: now, running: None })
+        let check = std::env::var(READY_ENV).unwrap_or_default();
+        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None })
     }
 
     fn say_ready(&self) {
@@ -102,21 +108,34 @@ impl Ready {
         }
     }
 
-    /// Between waits: start the next check, or cut one that hangs. False once it gave up.
+    /// Stops the check running now, if any; it is reaped by the loop.
+    fn cut(&mut self) {
+        if let Some((pid, _)) = self.running.take() {
+            // SAFETY: kill on the group this shim made for the check.
+            unsafe { libc::killpg(pid, libc::SIGKILL) };
+        }
+    }
+
+    /// Between waits: start the next check, or cut one that hangs. False once it is done with.
     fn tend(&mut self, set: &libc::sigset_t) -> bool {
         let now = std::time::Instant::now();
+        if let Some(at) = self.gave_up {
+            if now - at > KILL_AFTER {
+                forward(libc::SIGKILL);
+                return false;
+            }
+            return true;
+        }
         match self.running {
-            Some((pid, started)) if now - started > READY_CHECK_LIMIT => {
-                // SAFETY: kill on the group this shim made for the check; it is reaped by the loop.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-                self.running = None;
+            Some((_, started)) if now - started > READY_CHECK_LIMIT => {
+                self.cut();
                 self.next = now + READY_EVERY;
             }
             Some(_) => {}
             None if now - self.since > READY_LIMIT => {
                 eprintln!("kawaribanko: 15分たっても準備ができない（{}）ので止める", self.check);
                 forward(libc::SIGTERM);
-                return false;
+                self.gave_up = Some(now);
             }
             None if now >= self.next => {
                 let mut command = Command::new("sh");
@@ -158,7 +177,7 @@ impl Ready {
         if self.running.is_some_and(|(p, _)| p == pid) {
             self.running = None;
             self.next = std::time::Instant::now() + READY_EVERY;
-            return std::process::ExitStatus::from_raw(status).success();
+            return self.gave_up.is_none() && std::process::ExitStatus::from_raw(status).success();
         }
         false
     }
@@ -372,17 +391,15 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             }
             continue; // there may be more to collect at once
         }
-        if code.is_some() {
-            // The server ended before it was ready: a check still running goes with it.
-            if let Some((pid, _)) = ready.take().and_then(|r| r.running) {
-                // SAFETY: kill on the group this shim made for the check.
-                unsafe { libc::killpg(pid, libc::SIGKILL) };
-            }
-        } else if ready.as_mut().is_some_and(|r| !r.tend(&set)) {
+        if ready.as_mut().is_some_and(|r| !r.tend(&set)) {
             ready = None;
         }
         if let Some(sig) = take_signal(&set, 50) {
             forward(sig); // the whole tree, not only direct children
+                          // Stopped while coming up: never ready.
+            if let Some(mut r) = ready.take() {
+                r.cut();
+            }
         }
     }
     let code = code.unwrap_or(1);

@@ -126,8 +126,11 @@ class DaemonTest(unittest.TestCase):
 
     def tearDown(self):
         try:
-            for j in (self.d.get("/status") or {}).get("running", []):
+            status = self.d.get("/status") or {}
+            for j in status.get("running", []) + status.get("serving", []):
                 self.d.post(f"/jobs/{j['id']}/cancel", {"force": True})
+            # A server let go here must be gone before its daemon is.
+            until(lambda: not any((self.d.get("/status") or {}).get(k) for k in ("running", "serving")))
         finally:
             if self.d.proc and self.d.proc.poll() is None:
                 self.d.kill()  # never leave a daemon behind, even when the test broke
@@ -1137,6 +1140,50 @@ class HolderTest(unittest.TestCase):
         self.assertEqual(r, {"http_status": 403})
 
 
+class StreamTest(unittest.TestCase):
+    """The GPU read the way it is on the PC: one nvidia-smi left running, printing a line each
+    tick (a fake one on PATH), not the file the other tests read whenever they like."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.gpu = tmp / "gpu"
+        self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        smi = bin_dir / "nvidia-smi"
+        smi.write_text('#!/bin/sh\nms=1000; prev=""\n'
+                       'for a in "$@"; do [ "$prev" = "-lms" ] && ms=$a; prev=$a; done\n'
+                       'while :; do cat "$FAKE_SMI_FILE"; sleep "$(awk "BEGIN{print $ms/1000}")"; done\n')
+        smi.chmod(0o755)
+        self.d = Daemon(tmp / "home", free_port(), self.gpu, tmp / "lock")
+        base = self.d.env(KAWARIBANKO_TICK="0.2", FAKE_SMI_FILE=str(self.gpu),
+                          PATH=f"{bin_dir}:{os.environ['PATH']}")
+        base.pop("KAWARIBANKO_FAKE_GPU")
+        self.d.env = lambda **extra: base | extra
+        self.d.start()
+        until(lambda: self.d.get("/status")["gpu"]["state"] == "free", timeout=20)
+
+    def test_memory_a_job_leaves_held_is_told(self):
+        for n in range(3):  # at different moments within a tick
+            self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+            time.sleep(0.5 + 0.07 * n)
+            a = self.d.submit(["sh", "-c", f"sleep 0.6; echo '0, 16000, 24564, 10.0, 300.0' > {self.gpu}; "
+                                           f"sleep 0.{n + 1}"])
+            until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+            self.assertGreaterEqual(self.d.job(a)["vram_left"] or 0, 15000, f"try {n}")
+
+    def test_work_a_job_leaves_running_holds_the_next(self):
+        a = self.d.submit(["sh", "-c", f"sleep 0.6; echo '90, 500, 24564, 200.0, 300.0' > {self.gpu}"])
+        b = self.d.submit(["true"])
+        until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+        time.sleep(1.0)
+        self.assertEqual(self.d.job(b)["state"], "queued")
+        self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+        until(lambda: self.d.job(b)["state"] == "done", timeout=30)
+
+
 class ServeTest(unittest.TestCase):
     """`kwb serve`: a server comes up in turn, gives the turn back once ready and is a holder."""
     tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
@@ -1182,6 +1229,41 @@ class ServeTest(unittest.TestCase):
         self.serve()
         r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="tts"))
         self.assertEqual(r, {"http_status": 400})
+        self.kwb("holder", "models", "--", "true")
+        r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="models"))
+        self.assertEqual(r, {"http_status": 400})  # not taken over from the one who registered it
+
+    def test_a_server_a_script_puts_in_the_background_still_comes_up(self):
+        s = self.serve(ready=f"test -f {self.up}", cmd=("sh", "-c", "sleep 300 & exit 0"))
+        until(lambda: self.state(s) == "running")
+        time.sleep(0.3)
+        self.up.touch()
+        until(lambda: self.state(s) == "serving")
+
+    def test_what_comes_after_a_server_starts_once_it_is_up(self):
+        s = self.serve()
+        b = self.d.submit(["true"], uses="tts", after=s)
+        until(lambda: self.state(b) == "done")
+        self.assertEqual(self.state(s), "serving")
+
+    def test_one_stopped_while_coming_up_is_cancelled_not_served(self):
+        s = self.serve(ready=f"test -f {self.up}")
+        until(lambda: self.state(s) == "running")
+        self.d.post(f"/jobs/{s}/cancel")
+        until(lambda: self.state(s) == "cancelled")
+        self.assertNotIn("tts", self.d.get("/holders"))
+
+    def test_the_next_one_is_estimated_by_the_time_to_come_up(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        time.sleep(2)
+        self.d.post(f"/jobs/{s}/cancel")
+        until(lambda: self.state(s) == "done")
+        self.d.post("/hold")
+        self.serve()
+        estimate = self.d.get("/status")["queue"][0]["estimate"]
+        self.assertEqual(estimate["source"], "history")
+        self.assertLess(estimate["seconds"], 1.5)
 
     def test_the_command_returns_once_it_is_up(self):
         cli = subprocess.Popen([KWB, "serve", "tts", "--ready", f"test -f {self.up}", "--", "sleep", "300"],
