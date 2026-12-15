@@ -94,6 +94,8 @@ struct Ready {
     gave_up: Option<std::time::Instant>,
     /// The ready file could not be written; said once.
     unwritten: bool,
+    /// The check failed to start once and was said so; later failures stay quiet.
+    unstarted: bool,
 }
 
 impl Ready {
@@ -101,7 +103,7 @@ impl Ready {
         let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
         let now = std::time::Instant::now();
         let check = std::env::var(READY_ENV).unwrap_or_default();
-        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None, unwritten: false })
+        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None, unwritten: false, unstarted: false })
     }
 
     /// True once the daemon can hear it; a file that cannot be written leaves the checks going.
@@ -194,7 +196,9 @@ impl Ready {
                         std::mem::forget(child); // reaped by the loop with waitpid(-1)
                     }
                     Err(e) => {
-                        eprintln!("kawaribanko: 準備の確かめを起こせない: {e}");
+                        if !std::mem::replace(&mut self.unstarted, true) {
+                            eprintln!("kawaribanko: 準備の確かめを起こせない: {e}");
+                        }
                         self.next = now + READY_EVERY;
                     }
                 }

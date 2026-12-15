@@ -1141,6 +1141,8 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
         Cmd::Serve { name, ready, label, after, detach, wait_limit, submit_id, cmd } => {
             let label = label.or_else(|| Some(name.clone()));
             let key = Some(format!("serve:{name}"));
+            // An empty check is no check: sh -c "" would pass at once anyway.
+            let ready = ready.filter(|r| !r.trim().is_empty());
             let serve = Some((name, ready));
             cmd_run(label, key, None, false, after, detach, false, wait_limit, submit_id, None, serve, cmd)
         }
