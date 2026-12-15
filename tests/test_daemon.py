@@ -1238,7 +1238,7 @@ class ServeTest(unittest.TestCase):
     def test_comfy_through_a_server_not_up_yet_drops_the_old_registration(self):
         self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "true")
         self.d.submit(["sleep", "3"])
-        self.serve(name="comfy")  # queued behind the job above
+        self.serve(name="comfy", cmd=("true",))  # queued behind the job above; nothing left after
         wf = Path(self.tmp.name) / "wf.json"
         wf.write_text("{}")
         self.kwb("comfy", str(wf), "--port", "8188", "--uses", "comfy", "--detach")
