@@ -1235,6 +1235,22 @@ class ServeTest(unittest.TestCase):
         until(lambda: self.state(s) == "done")
         self.assertNotIn("tts", self.d.get("/holders"))
 
+    def test_comfy_through_a_server_not_up_yet_drops_the_old_registration(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "true")
+        self.d.submit(["sleep", "3"])
+        self.serve(name="comfy")  # queued behind the job above
+        wf = Path(self.tmp.name) / "wf.json"
+        wf.write_text("{}")
+        self.kwb("comfy", str(wf), "--port", "8188", "--uses", "comfy", "--detach")
+        self.assertNotIn("ComfyUI 127.0.0.1:8188", self.d.get("/holders"))
+
+    def test_comfy_through_a_name_not_a_server_keeps_the_registration(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "true")
+        wf = Path(self.tmp.name) / "wf.json"
+        wf.write_text("{}")
+        self.kwb("comfy", str(wf), "--port", "8188", "--uses", "typo", "--detach")
+        self.assertIn("ComfyUI 127.0.0.1:8188", self.d.get("/holders"))
+
     def test_one_server_per_name(self):
         self.serve()
         r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="tts"))

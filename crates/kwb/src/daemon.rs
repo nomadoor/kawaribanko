@@ -663,6 +663,8 @@ impl Core {
             env.push((crate::shim::READY_FILE_ENV.into(), file.to_string_lossy().into_owned()));
             env.push((crate::shim::READY_ENV.into(), job.ready.clone().unwrap_or_default()));
         }
+        // Beside one of ours, even one whose processes are gone: what is left is either's.
+        let beside = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
@@ -670,9 +672,6 @@ impl Core {
                 if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
                     self.vram_low.insert(id, mib);
                 }
-                // Beside one of ours, even one whose processes are gone: what is left is either's.
-                let beside =
-                    self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
                 if !beside.is_empty() {
                     self.crowded.insert(id);
                     self.crowded.extend(beside);
@@ -1132,6 +1131,16 @@ impl Core {
         Ok(all)
     }
 
+    /// The names of `kwb serve` servers queued, coming up or up.
+    pub fn servers(&self) -> Result<Vec<String>> {
+        Ok(self
+            .store
+            .jobs("WHERE serve IS NOT NULL AND state IN ('queued','starting','running','serving')", [])?
+            .into_iter()
+            .filter_map(|j| j.serve)
+            .collect())
+    }
+
     /// The holders registered with `kwb holder` (or by `kwb comfy`).
     fn registered(&self) -> Result<BTreeMap<String, Vec<String>>> {
         Ok(self.store.meta("holders")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
@@ -1459,6 +1468,7 @@ impl Daemon {
                 ["status"] => answer(locked(&self.core).status().map(|s| json!(s))),
                 ["users"] => answer(self.users().map(|u| json!(u))),
                 ["holders"] => answer(locked(&self.core).holders().map(|h| json!(h))),
+                ["servers"] => answer(locked(&self.core).servers().map(|n| json!(n))),
                 ["jobs", n] if number(n).is_some() => match locked(&self.core).job(number(n).unwrap()) {
                     Ok(Some(j)) => (200, json!(j)),
                     Ok(None) => (404, json!({"error": "no such job"})),
