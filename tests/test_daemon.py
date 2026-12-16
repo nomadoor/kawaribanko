@@ -1237,10 +1237,16 @@ class LeftTest(unittest.TestCase):
         self.assertIn("置いて順番を返した", job["reason"])
         self.assertLess(job["ended_at"] - job["started_at"], 2.0)  # timed to the command's end
         until(lambda: self.state(b) == "done")
-        left = subprocess.run(["pgrep", "-f", "^sleep 61.4826$"], capture_output=True, text=True).stdout.split()
-        self.assertTrue(left)  # left running, not stopped
-        for pid in left:
-            os.kill(int(pid), 9)
+        pid = int(next(p for p in r["left"] if "sleep 61.4826" in p).split()[0])
+        self.assertIn("sleep 61.4826", job["reason"])
+        os.kill(pid, 0)  # left running, not stopped
+        os.kill(pid, 9)
+
+    def test_what_works_on_the_cpu_keeps_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do :; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
 
     def test_a_command_that_ends_with_nothing_left_shows_nothing(self):
         a = self.d.submit(["sh", "-c", "sleep 0.5"])

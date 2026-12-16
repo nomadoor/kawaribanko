@@ -34,10 +34,12 @@ use crate::estimate::{estimate, remaining, written_after_steps, written_fraction
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
-use crate::procs::{carries_token, describe_process, descendants, job_processes, process_start, signal_process, JOB_ENV};
+use crate::procs::{carries_token, cpu_seconds, describe_process, descendants, job_processes, process_start, signal_process, JOB_ENV};
 use crate::store::{random_hex, Job, Store, MAX_ETA};
 
 const AGING_S: f64 = 600.0;
+/// CPU a job's leftovers may use (cores, on average) and still count as only waiting.
+const LEFT_CPU: f64 = 0.05;
 const EMPTY_SCANS_TO_END: u32 = 2;
 const KEEP_LOGS_DAYS: f64 = 14.0;
 /// VRAM (MiB) a job may leave held after it before the one who queued it is told.
@@ -334,7 +336,7 @@ impl Config {
             && cfg.left_quiet.is_finite()
             && cfg.left_quiet >= 0.0;
         if !sane {
-            die("kawaribanko: KAWARIBANKO_TICK, _STALE, _HIGH, _STOP_AFTER or _RESUME_AFTER is out of range".into());
+            die("kawaribanko: KAWARIBANKO_TICK, _STALE, _HIGH, _STOP_AFTER, _RESUME_AFTER or _LEFT_QUIET is out of range".into());
         }
         cfg
     }
@@ -365,8 +367,11 @@ pub struct Core {
     /// Jobs that ran beside another of ours: what is left after them may be the other's.
     crowded: HashSet<i64>,
     /// Since when the GPU has been quiet while a job's command was over and only what it started
-    /// still ran (monotonic).
-    quiet_since: HashMap<i64, f64>,
+    /// still ran (monotonic), and the CPU seconds those had used by then.
+    quiet_since: HashMap<i64, (f64, f64)>,
+    /// Supervisors of jobs that gave their turn back while what they started still runs: reaped
+    /// once those end, so none stays a zombie of the daemon.
+    let_go: Vec<Child>,
     /// A quiet reading came after our last job ended (or our own load hides it): the next may go.
     looked: bool,
     sample: Option<Sample>,
@@ -405,6 +410,7 @@ impl Core {
             vram_low: HashMap::new(),
             crowded: HashSet::new(),
             quiet_since: HashMap::new(),
+            let_go: Vec::new(),
             looked: true,
             progress_seen: Default::default(),
             progress_pace: Default::default(),
@@ -518,8 +524,8 @@ impl Core {
 
     pub fn job(&self, id: i64) -> Result<Option<JobDetail>> {
         Ok(self.store.job(id)?.map(|j| {
-            let main = (j.state == "running").then(|| self.main_ended(j.id)).flatten();
-            let left = if main.is_some() { Self::left_running(&j) } else { Vec::new() };
+            let left = if self.main_over(&j).is_some() { Self::left_running(&j) } else { Vec::new() };
+            let main = self.main_over(&j).filter(|_| !left.is_empty());
             JobDetail {
             id: j.id,
             label: j.label,
@@ -652,20 +658,38 @@ impl Core {
         Some((code, at.as_secs_f64()))
     }
 
-    /// What a job whose command is over still has running, besides its supervisor.
-    fn left_running(job: &Job) -> Vec<String> {
-        job_processes(&job.token).into_iter().filter(|&p| Some(p as i64) != job.pid).map(describe_process).collect()
+    /// What a job whose command is over still has running, besides its supervisor: by its mark,
+    /// and under its supervisor for what dropped the mark (`env -i`).
+    fn left_pids(job: &Job) -> Vec<i32> {
+        let mut pids = job_processes(&job.token);
+        if job.leader_alive_by_pid() {
+            let shim = job.pid.expect("alive means known") as i32;
+            pids.extend(descendants(shim).into_iter().map(|(p, _)| p));
+            pids.retain(|&p| p != shim);
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
     }
 
-    /// The command ended and the GPU has stayed quiet since, with only what it started still
-    /// running: those are no GPU work. The job gives its turn back and leaves them running; if
-    /// they take the GPU later, that is work outside the window, as anyone's.
+    fn left_running(job: &Job) -> Vec<String> {
+        Self::left_pids(job).into_iter().map(describe_process).collect()
+    }
+
+    /// The command of a job that may still give its turn back early: over, with what it started
+    /// still running. Not a server (it is meant to stay) nor a job being stopped.
+    fn main_over(&self, job: &Job) -> Option<(i32, f64)> {
+        (job.state == "running" && job.serve.is_none() && job.cancel == 0).then(|| self.main_ended(job.id)).flatten()
+    }
+
+    /// The command ended, and since then the GPU has stayed quiet and what it started has hardly
+    /// used the CPU either: those are no work, only something left waiting (a runner, a
+    /// connection). The job gives its turn back and leaves them running; if they take the GPU
+    /// later, that is work outside the window, as anyone's. Work in a CPU stage (preparing data,
+    /// downloading) uses the CPU, and keeps the turn.
     fn maybe_let_go(&mut self, job: &Job, latest: &impl Fn() -> Reading) -> Result<()> {
         let id = job.id;
-        let Some((code, at)) = (job.state == "running" && job.serve.is_none() && job.cancel == 0)
-            .then(|| self.main_ended(id))
-            .flatten()
-        else {
+        let Some((code, at)) = self.main_over(job) else {
             self.quiet_since.remove(&id);
             return Ok(());
         };
@@ -676,15 +700,28 @@ impl Core {
             self.quiet_since.remove(&id);
             return Ok(());
         }
-        let since = *self.quiet_since.entry(id).or_insert_with(mono);
-        if mono() - since < self.cfg.left_quiet {
+        let pids = Self::left_pids(job);
+        let cpu: f64 = pids.iter().map(|&p| cpu_seconds(p)).sum();
+        let (since, cpu_then) = *self.quiet_since.entry(id).or_insert_with(|| (mono(), cpu));
+        let span = mono() - since;
+        if span < self.cfg.left_quiet {
             return Ok(());
         }
-        let left = Self::left_running(job).len();
-        let why = format!(
-            "コマンドは終わり、GPUが{}静かだったので、残った{left}個のプロセスを置いて順番を返した",
-            crate::cli::human(Some(self.cfg.left_quiet))
+        if cpu - cpu_then > LEFT_CPU * span {
+            // Busy on the CPU: counted again from now.
+            self.quiet_since.insert(id, (mono(), cpu));
+            return Ok(());
+        }
+        let left: Vec<String> = pids.into_iter().map(describe_process).collect();
+        let mut why = format!(
+            "コマンドは終わり、GPUもCPUも{}静かだったので、残った{}個のプロセスを置いて順番を返した: {}",
+            crate::cli::human(Some(self.cfg.left_quiet)),
+            left.len(),
+            left.join(" / ")
         );
+        if let Some((cut, _)) = why.char_indices().nth(600) {
+            why.truncate(cut);
+        }
         let state = if code == 0 { "done" } else { "failed" };
         self.store.tx(|s| {
             // Timed to the command's end: the estimates of the next ones are not stretched.
@@ -695,6 +732,9 @@ impl Core {
             s.bump_version()
         })?;
         let _ = std::fs::remove_file(self.main_file(id));
+        if let Some(child) = self.procs.remove(&id) {
+            self.let_go.push(child);
+        }
         self.forget(id);
         self.job_ended(mono());
         Ok(())
@@ -1088,6 +1128,7 @@ impl Core {
     /// `latest` gives the newest GPU reading; it is asked only after the jobs are matched, so the
     /// decision uses the reading of this moment, not one from before a slow round.
     pub fn step(&mut self, latest: impl Fn() -> Reading) -> Result<()> {
+        self.let_go.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
         self.reconcile(&latest)?;
         self.reconciled = true;
         let reading = latest();
@@ -1325,9 +1366,12 @@ impl Core {
                 _ => None,
             };
             let mut view = Self::view(&job, e);
-            if let Some((_, at)) = self.main_ended(job.id) {
-                view.main_ended = Some(at);
-                view.left = Self::left_running(&job);
+            if let Some((_, at)) = self.main_over(&job) {
+                let left = Self::left_running(&job);
+                if !left.is_empty() {
+                    view.main_ended = Some(at);
+                    view.left = left;
+                }
             }
             running.push(RunningJob { job: view, elapsed, remaining: left });
         }

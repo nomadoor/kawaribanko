@@ -93,6 +93,18 @@ pub fn carries_token(pid: i32, token: &str) -> bool {
 }
 
 /// Live (non-zombie) processes that carry the job's token in their environment.
+/// CPU seconds a process has used so far (user and system), from /proc/PID/stat.
+pub fn cpu_seconds(pid: i32) -> f64 {
+    // SAFETY: sysconf has no preconditions.
+    let hz = unsafe { libc::sysconf(libc::_SC_CLK_TCK) }.max(1) as f64;
+    stat_fields(pid)
+        .map(|f| {
+            let tick = |i: usize| f.get(i).and_then(|t| t.parse::<f64>().ok()).unwrap_or(0.0);
+            (tick(11) + tick(12)) / hz
+        })
+        .unwrap_or(0.0)
+}
+
 /// "pid command line", short, for showing what a job left running.
 pub fn describe_process(pid: i32) -> String {
     let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();

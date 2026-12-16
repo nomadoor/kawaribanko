@@ -36,7 +36,7 @@ AIのエージェントが使うとき
   サーバーを起こすなら kwb serve 名前 --ready 確かめるコマンド -- 起こすコマンド
     （作業の中で setsid nohup ... & と切り離すと、その作業は順番を持ったまま終わらない）
   ずっと動くプロセス（ランナー、見張り）は、作業の中で初めて起こさない。
-    コマンドが終わっても、それが残るあいだ順番を持つ（GPUが10分静かなら、置いて返す）";
+    コマンドが終わっても、それが残るあいだ順番を持つ（GPUもCPUも10分静かなら、置いて返す）";
 
 #[derive(Parser)]
 #[command(name = "kwb", about = "GPUを使う作業を、かわりばんこに走らせる", after_help = EPILOG, version)]
@@ -554,7 +554,7 @@ fn print_status(s: &Status) {
         );
         if let Some(at) = j.main_ended {
             println!(
-                "    コマンドは {} に終わった。残った{}個のプロセスを待っている（GPUがしばらく静かなら、置いて順番を返す。中身は kwb show {}）",
+                "    コマンドは {} に終わった。残った{}個のプロセスを待っている（GPUもCPUもしばらく静かなら、置いて順番を返す。中身は kwb show {}）",
                 hhmm(at),
                 j.left.len(),
                 j.id
