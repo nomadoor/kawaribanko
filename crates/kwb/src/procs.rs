@@ -93,6 +93,14 @@ pub fn carries_token(pid: i32, token: &str) -> bool {
 }
 
 /// Live (non-zombie) processes that carry the job's token in their environment.
+/// "pid command line", short, for showing what a job left running.
+pub fn describe_process(pid: i32) -> String {
+    let raw = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+    let line: String = raw.split(|&b| b == 0).filter(|w| !w.is_empty()).map(String::from_utf8_lossy).collect::<Vec<_>>().join(" ");
+    let line: String = line.chars().take(120).collect();
+    format!("{pid} {line}")
+}
+
 pub fn job_processes(token: &str) -> Vec<i32> {
     let needle = token_needle(token);
     let me = std::process::id() as i32;

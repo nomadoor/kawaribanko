@@ -61,6 +61,12 @@ pub struct JobView {
     pub reason: Option<String>,
     pub log: Option<String>,
     pub estimate: Estimate,
+    /// When the command itself ended while what it started still runs (epoch seconds).
+    #[serde(default)]
+    pub main_ended: Option<f64>,
+    /// What it left running then: "pid command" each.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -130,6 +136,12 @@ pub struct JobDetail {
     /// was a lot: something the job started kept its memory.
     #[serde(default)]
     pub vram_left: Option<i64>,
+    /// When the command itself ended while what it started still runs (epoch seconds).
+    #[serde(default)]
+    pub main_ended: Option<f64>,
+    /// What it left running then: "pid command" each.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 /// A process connected to the GPU that is not one of the window's jobs.
@@ -181,6 +193,8 @@ mod tests {
                 reason: None,
                 log: None,
                 estimate: Estimate::unknown(),
+                main_ended: None,
+                left: Vec::new(),
             },
             starts_in: None,
             starts_in_unknown_because: None,

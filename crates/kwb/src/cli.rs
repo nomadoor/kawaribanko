@@ -34,7 +34,9 @@ AIのエージェントが使うとき
     続きは kwb wait 番号、ログは kwb logs 番号 -f。長いと分かっていれば --detach
   待っているあいだに止めると取り消し、走り始めたあとに止めると見るのをやめるだけ
   サーバーを起こすなら kwb serve 名前 --ready 確かめるコマンド -- 起こすコマンド
-    （作業の中で setsid nohup ... & と切り離すと、その作業は順番を持ったまま終わらない）";
+    （作業の中で setsid nohup ... & と切り離すと、その作業は順番を持ったまま終わらない）
+  ずっと動くプロセス（ランナー、見張り）は、作業の中で初めて起こさない。
+    コマンドが終わっても、それが残るあいだ順番を持つ（GPUが10分静かなら、置いて返す）";
 
 #[derive(Parser)]
 #[command(name = "kwb", about = "GPUを使う作業を、かわりばんこに走らせる", after_help = EPILOG, version)]
@@ -406,6 +408,17 @@ pub fn human(seconds: Option<f64>) -> String {
     }
 }
 
+/// "10:11" for a moment in epoch seconds, local time.
+fn hhmm(at: f64) -> String {
+    let t = at as libc::time_t;
+    // SAFETY: localtime_r writes into the zeroed struct we pass.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
+        return String::new();
+    }
+    format!("{:02}:{:02}", tm.tm_hour, tm.tm_min)
+}
+
 fn clock(seconds_from_now: Option<f64>) -> String {
     let Some(s) = seconds_from_now.filter(|s| (0.0..=30.0 * 86400.0).contains(s)) else { return String::new() };
     let at =
@@ -539,6 +552,14 @@ fn print_status(s: &Status) {
             clock(r.remaining),
             if j.light { "  軽い" } else { "" }
         );
+        if let Some(at) = j.main_ended {
+            println!(
+                "    コマンドは {} に終わった。残った{}個のプロセスを待っている（GPUがしばらく静かなら、置いて順番を返す。中身は kwb show {}）",
+                hhmm(at),
+                j.left.len(),
+                j.id
+            );
+        }
     }
     for (n, q) in s.queue.iter().enumerate() {
         let j = &q.job;
@@ -1062,6 +1083,12 @@ fn cmd_show(id: i64, as_json: bool) -> i32 {
     }
     if let Some(words) = left_words(&j) {
         println!("  {words}");
+    }
+    if let Some(at) = j.main_ended {
+        println!("  コマンドは {} に終わった。残っているプロセス:", hhmm(at));
+        for p in &j.left {
+            println!("    {p}");
+        }
     }
     0
 }

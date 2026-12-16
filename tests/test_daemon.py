@@ -1194,6 +1194,59 @@ class StreamTest(unittest.TestCase):
         until(lambda: self.d.job(b)["state"] == "done", timeout=30)
 
 
+class LeftTest(unittest.TestCase):
+    """A command that ends while what it started runs on: shown, and let go once the GPU is quiet."""
+    tearDown, state = DaemonTest.tearDown, DaemonTest.state
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.gpu = tmp / "gpu"
+        self.gpu.write_text("0,500,24564")
+        self.d = Daemon(tmp / "home", free_port(), self.gpu, tmp / "lock")
+        env = self.d.env
+
+        def with_quiet(**extra):
+            return env(KAWARIBANKO_LEFT_QUIET="1.5", **extra)
+        self.d.env = with_quiet
+        self.d.start()
+        until(lambda: self.d.get("/status")["gpu"]["state"] == "free")
+
+    def tearDown(self):
+        DaemonTest.tearDown(self)
+
+    def leave(self, seconds):
+        """A command that starts a process of its own in the background and ends at once."""
+        return self.d.submit(["sh", "-c", f"sleep {seconds} & exit 3"])
+
+    def test_it_is_shown_and_let_go_with_what_it_left_running(self):
+        self.gpu.write_text("90,500,24564")  # busy: not let go yet
+        a = self.leave(61.4826)
+        b = self.d.submit(["true"])
+        until(lambda: (self.d.get("/status")["running"] or [{}])[0].get("main_ended"))
+        r = self.d.get("/status")["running"][0]
+        self.assertEqual(r["id"], a)
+        self.assertTrue(any("sleep 61.4826" in p for p in r["left"]), r["left"])
+        self.assertTrue(any("sleep 61.4826" in p for p in self.d.job(a)["left"]))
+        time.sleep(2.5)
+        self.assertEqual(self.state(a), "running")  # the GPU is not quiet
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(a) == "failed", timeout=15)
+        job = self.d.job(a)
+        self.assertEqual(job["exit_code"], 3)  # the command's own
+        self.assertIn("置いて順番を返した", job["reason"])
+        self.assertLess(job["ended_at"] - job["started_at"], 2.0)  # timed to the command's end
+        until(lambda: self.state(b) == "done")
+        left = subprocess.run(["pgrep", "-f", "^sleep 61.4826$"], capture_output=True, text=True).stdout.split()
+        self.assertTrue(left)  # left running, not stopped
+        for pid in left:
+            os.kill(int(pid), 9)
+
+    def test_a_command_that_ends_with_nothing_left_shows_nothing(self):
+        a = self.d.submit(["sh", "-c", "sleep 0.5"])
+        until(lambda: self.state(a) == "done")
+        self.assertIsNone(self.d.job(a)["main_ended"])
+
 class ServeTest(unittest.TestCase):
     """`kwb serve`: a server comes up in turn, gives the turn back once ready and is a holder."""
     tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb

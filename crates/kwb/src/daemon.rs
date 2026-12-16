@@ -34,7 +34,7 @@ use crate::estimate::{estimate, remaining, written_after_steps, written_fraction
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
-use crate::procs::{carries_token, descendants, job_processes, process_start, signal_process, JOB_ENV};
+use crate::procs::{carries_token, describe_process, descendants, job_processes, process_start, signal_process, JOB_ENV};
 use crate::store::{random_hex, Job, Store, MAX_ETA};
 
 const AGING_S: f64 = 600.0;
@@ -297,6 +297,9 @@ pub struct Config {
     pub stale_after: f64,
     /// The umask jobs get: the caller's, not the daemon's own 077.
     pub user_umask: u32,
+    /// Seconds the GPU stays quiet after a job's command ended, with only what it started left
+    /// running, before the job gives its turn back and leaves those running.
+    pub left_quiet: f64,
 }
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -318,6 +321,7 @@ impl Config {
             resume_after: setting("KAWARIBANKO_RESUME_AFTER", 10),
             stale_after: setting("KAWARIBANKO_STALE", 10.0),
             user_umask: 0o022,
+            left_quiet: setting("KAWARIBANKO_LEFT_QUIET", 600.0),
         };
         // A bad value must stop the start, not kill the watching threads later.
         let sane = cfg.tick.is_finite()
@@ -326,7 +330,9 @@ impl Config {
             && cfg.stale_after >= 0.0
             && (0..=100).contains(&cfg.high)
             && cfg.stop_after >= 1
-            && cfg.resume_after >= 1;
+            && cfg.resume_after >= 1
+            && cfg.left_quiet.is_finite()
+            && cfg.left_quiet >= 0.0;
         if !sane {
             die("kawaribanko: KAWARIBANKO_TICK, _STALE, _HIGH, _STOP_AFTER or _RESUME_AFTER is out of range".into());
         }
@@ -358,6 +364,9 @@ pub struct Core {
     vram_low: HashMap<i64, i64>,
     /// Jobs that ran beside another of ours: what is left after them may be the other's.
     crowded: HashSet<i64>,
+    /// Since when the GPU has been quiet while a job's command was over and only what it started
+    /// still ran (monotonic).
+    quiet_since: HashMap<i64, f64>,
     /// A quiet reading came after our last job ended (or our own load hides it): the next may go.
     looked: bool,
     sample: Option<Sample>,
@@ -395,6 +404,7 @@ impl Core {
             gone_at: HashMap::new(),
             vram_low: HashMap::new(),
             crowded: HashSet::new(),
+            quiet_since: HashMap::new(),
             looked: true,
             progress_seen: Default::default(),
             progress_pace: Default::default(),
@@ -507,7 +517,10 @@ impl Core {
     }
 
     pub fn job(&self, id: i64) -> Result<Option<JobDetail>> {
-        Ok(self.store.job(id)?.map(|j| JobDetail {
+        Ok(self.store.job(id)?.map(|j| {
+            let main = (j.state == "running").then(|| self.main_ended(j.id)).flatten();
+            let left = if main.is_some() { Self::left_running(&j) } else { Vec::new() };
+            JobDetail {
             id: j.id,
             label: j.label,
             key: j.key,
@@ -528,7 +541,9 @@ impl Core {
             reason: j.reason,
             serve: j.serve,
             vram_left: j.vram_left,
-        }))
+            main_ended: main.map(|(_, at)| at),
+            left,
+        }}))
     }
 
     /// "cancelled" (it was waiting), "stopping" (signalled), "running" (it started and only the
@@ -622,6 +637,80 @@ impl Core {
     /// Where the supervisor of a `kwb serve` job says its server is ready.
     fn ready_file(&self, id: i64) -> PathBuf {
         self.cfg.home.join("logs").join(format!("{id}.ready"))
+    }
+
+    fn main_file(&self, id: i64) -> PathBuf {
+        self.cfg.home.join("logs").join(format!("{id}.main"))
+    }
+
+    /// The command's own exit code and when it ended (epoch seconds), once it ended while what it
+    /// started still runs.
+    fn main_ended(&self, id: i64) -> Option<(i32, f64)> {
+        let file = self.main_file(id);
+        let code = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
+        let at = std::fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((code, at.as_secs_f64()))
+    }
+
+    /// What a job whose command is over still has running, besides its supervisor.
+    fn left_running(job: &Job) -> Vec<String> {
+        job_processes(&job.token).into_iter().filter(|&p| Some(p as i64) != job.pid).map(describe_process).collect()
+    }
+
+    /// The command ended and the GPU has stayed quiet since, with only what it started still
+    /// running: those are no GPU work. The job gives its turn back and leaves them running; if
+    /// they take the GPU later, that is work outside the window, as anyone's.
+    fn maybe_let_go(&mut self, job: &Job, latest: &impl Fn() -> Reading) -> Result<()> {
+        let id = job.id;
+        let Some((code, at)) = (job.state == "running" && job.serve.is_none() && job.cancel == 0)
+            .then(|| self.main_ended(id))
+            .flatten()
+        else {
+            self.quiet_since.remove(&id);
+            return Ok(());
+        };
+        let reading = latest();
+        let quiet = mono() - reading.finished <= self.cfg.stale_after
+            && reading.sample.is_some_and(|s| self.detector.quiet(&s));
+        if !quiet {
+            self.quiet_since.remove(&id);
+            return Ok(());
+        }
+        let since = *self.quiet_since.entry(id).or_insert_with(mono);
+        if mono() - since < self.cfg.left_quiet {
+            return Ok(());
+        }
+        let left = Self::left_running(job).len();
+        let why = format!(
+            "コマンドは終わり、GPUが{}静かだったので、残った{left}個のプロセスを置いて順番を返した",
+            crate::cli::human(Some(self.cfg.left_quiet))
+        );
+        let state = if code == 0 { "done" } else { "failed" };
+        self.store.tx(|s| {
+            // Timed to the command's end: the estimates of the next ones are not stretched.
+            s.exec(
+                "UPDATE jobs SET state=?, exit_code=?, ended_at=?, reason=?, env='{}' WHERE id=?",
+                params![state, code, at, why, id],
+            )?;
+            s.bump_version()
+        })?;
+        let _ = std::fs::remove_file(self.main_file(id));
+        self.forget(id);
+        self.job_ended(mono());
+        Ok(())
+    }
+
+    /// Drops what the daemon kept about a job that has ended.
+    fn forget(&mut self, id: i64) {
+        if let Some(mut child) = self.procs.remove(&id) {
+            let _ = child.try_wait();
+        }
+        self.exit_codes.remove(&id);
+        self.empty_scans.remove(&id);
+        self.gone_at.remove(&id);
+        self.vram_low.remove(&id);
+        self.crowded.remove(&id);
+        self.quiet_since.remove(&id);
     }
 
     fn recorded_exit(&self, id: i64) -> Option<i32> {
@@ -764,6 +853,7 @@ impl Core {
                 if job.cancel != 0 {
                     self.terminate(id)?;
                 }
+                self.maybe_let_go(&job, latest)?;
                 continue;
             }
             // A child may be forking a grandchild just as we scan; one empty scan is not enough.
@@ -812,14 +902,8 @@ impl Core {
             })?;
             let _ = std::fs::remove_file(self.exit_file(id)); // the result is in the database now
             let _ = std::fs::remove_file(self.ready_file(id));
-            if let Some(mut child) = self.procs.remove(&id) {
-                let _ = child.try_wait();
-            }
-            self.exit_codes.remove(&id);
-            self.empty_scans.remove(&id);
-            self.gone_at.remove(&id);
-            self.vram_low.remove(&id);
-            self.crowded.remove(&id);
+            let _ = std::fs::remove_file(self.main_file(id));
+            self.forget(id);
             self.job_ended(gone);
         }
         Ok(())
@@ -1194,6 +1278,8 @@ impl Core {
             reason: job.reason.clone(),
             log: job.log.clone(),
             estimate: e,
+            main_ended: None,
+            left: Vec::new(),
         }
     }
 
@@ -1238,7 +1324,12 @@ impl Core {
                 (Some(a), Some(l)) => Some(a.max(l)),
                 _ => None,
             };
-            running.push(RunningJob { job: Self::view(&job, e), elapsed, remaining: left });
+            let mut view = Self::view(&job, e);
+            if let Some((_, at)) = self.main_ended(job.id) {
+                view.main_ended = Some(at);
+                view.left = Self::left_running(&job);
+            }
+            running.push(RunningJob { job: view, elapsed, remaining: left });
         }
         self.progress_seen.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
         self.progress_pace.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
@@ -1595,6 +1686,7 @@ mod tests {
             resume_after: 2,
             stale_after: 10.0,
             user_umask: 0o022,
+            left_quiet: 600.0,
         })
         .unwrap()
     }
