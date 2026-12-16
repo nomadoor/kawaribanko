@@ -432,6 +432,12 @@ class DaemonTest(unittest.TestCase):
         return subprocess.run([KWB, *args], env=self.d.env(),
                               capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
+    def test_a_forced_stop_kills_a_loop_that_keeps_starting_children(self):
+        a = self.d.submit(["sh", "-c", "trap '' TERM; while :; do sleep 0.2; done"])
+        until(lambda: self.state(a) == "running")
+        self.d.post(f"/jobs/{a}/cancel", {"force": True})
+        until(lambda: self.state(a) == "cancelled")
+
     def test_wait_returns_the_jobs_exit_code_or_75_while_it_still_runs(self):
         a = self.d.submit(["sh", "-c", "sleep 2.5; exit 4"])
         self.assertEqual(self.kwb("wait", str(a), "--timeout", "1s").returncode, 75)
@@ -1193,6 +1199,71 @@ class StreamTest(unittest.TestCase):
         self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
         until(lambda: self.d.job(b)["state"] == "done", timeout=30)
 
+
+class LeftTest(unittest.TestCase):
+    """A command that ends while what it started runs on: shown, and let go once the GPU is quiet."""
+    tearDown, state = DaemonTest.tearDown, DaemonTest.state
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.gpu = tmp / "gpu"
+        self.gpu.write_text("0,500,24564")
+        self.d = Daemon(tmp / "home", free_port(), self.gpu, tmp / "lock")
+        env = self.d.env
+
+        def with_quiet(**extra):
+            return env(KAWARIBANKO_LEFT_QUIET="1.5", **extra)
+        self.d.env = with_quiet
+        self.d.start()
+        until(lambda: self.d.get("/status")["gpu"]["state"] == "free")
+
+    def tearDown(self):
+        DaemonTest.tearDown(self)
+
+    def leave(self, seconds):
+        """A command that starts a process of its own in the background and ends at once."""
+        return self.d.submit(["sh", "-c", f"sleep {seconds} & exit 3"])
+
+    def test_it_is_shown_and_let_go_with_what_it_left_running(self):
+        self.gpu.write_text("90,500,24564")  # busy: not let go yet
+        a = self.leave(61.4826)
+        b = self.d.submit(["true"])
+        until(lambda: (self.d.get("/status")["running"] or [{}])[0].get("main_ended"))
+        r = self.d.get("/status")["running"][0]
+        self.assertEqual(r["id"], a)
+        self.assertTrue(any("sleep 61.4826" in p for p in r["left"]), r["left"])
+        self.assertTrue(any("sleep 61.4826" in p for p in self.d.job(a)["left"]))
+        time.sleep(2.5)
+        self.assertEqual(self.state(a), "running")  # the GPU is not quiet
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(a) == "failed", timeout=15)
+        job = self.d.job(a)
+        self.assertEqual(job["exit_code"], 3)  # the command's own
+        self.assertIn("置いて順番を返した", job["reason"])
+        self.assertLess(job["ended_at"] - job["started_at"], 2.0)  # timed to the command's end
+        until(lambda: self.state(b) == "done")
+        pid = int(next(p for p in r["left"] if "sleep 61.4826" in p).split()[0])
+        self.assertIn("sleep 61.4826", job["reason"])
+        os.kill(pid, 0)  # left running, not stopped
+        os.kill(pid, 9)
+
+    def test_what_works_on_the_cpu_keeps_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do :; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
+
+    def test_short_children_one_after_another_keep_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do timeout 0.4 sh -c 'while :; do :; done'; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
+
+    def test_a_command_that_ends_with_nothing_left_shows_nothing(self):
+        a = self.d.submit(["sh", "-c", "sleep 0.5"])
+        until(lambda: self.state(a) == "done")
+        self.assertIsNone(self.d.job(a)["main_ended"])
 
 class ServeTest(unittest.TestCase):
     """`kwb serve`: a server comes up in turn, gives the turn back once ready and is a holder."""

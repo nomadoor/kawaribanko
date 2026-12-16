@@ -6,6 +6,8 @@
 //! subreaper, so descendants that are orphaned (double forks, setsid, a parent that exits first)
 //! become its children instead of init's, and it exits only when every one of them is gone. The
 //! command's exit code is written to <exit-file>, so a restarted daemon still learns the result.
+//! When the command itself ends before what it started, its exit code also goes to `N.main` next
+//! to `N.exit`: the daemon can tell the command is over and only what it left is running.
 //!
 //! On SIGTERM or SIGINT it passes the signal to every descendant, adopted orphans included, and
 //! keeps waiting for them.
@@ -33,6 +35,15 @@ use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::process::Command;
 
 use crate::procs::{descendants, signal_if_same};
+
+/// Where the command's own exit code goes once it ends, while what it started may still run:
+/// `981.exit` → `981.main`.
+pub fn main_file(exit_file: &str) -> String {
+    match exit_file.strip_suffix(".exit") {
+        Some(base) => format!("{base}.main"),
+        None => format!("{exit_file}.main"),
+    }
+}
 
 /// Best effort: on a full disk the daemon still has this process's own exit code.
 fn write_exit(path: &str, code: i32) {
@@ -435,6 +446,8 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             if pid == main_pid {
                 let st = std::process::ExitStatus::from_raw(status);
                 code = st.code().or_else(|| st.signal().map(|s| 128 + s));
+                // What it started may go on: the daemon learns the command itself is over, and when.
+                write_exit(&main_file(&exit_file), code.unwrap_or(1));
                 if code != Some(0) {
                     // The command failed before its server was ready: whatever it left is no server.
                     if let Some(r) = ready.as_mut() {
