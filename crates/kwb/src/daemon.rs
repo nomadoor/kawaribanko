@@ -599,9 +599,11 @@ impl Core {
         let mut roots: HashSet<i32> = job_processes(&token).into_iter().collect();
         roots.extend(leader);
         // Each root's descendants first, deepest first: children that dropped the token are found
-        // only through their parents. With SIGKILL a root that still has live descendants is
-        // spared this round: the supervisor (a subreaper) keeps collecting orphans until the tree
-        // is gone, and a later scan kills what is left.
+        // only through their parents. With SIGKILL the supervisor, while it still has live
+        // descendants, is spared this round: as a subreaper it keeps collecting orphans until the
+        // tree is gone, and a later scan kills what is left. Any other root goes now, or a loop
+        // that keeps starting children would never be killed; its orphans go to the supervisor.
+        // With the supervisor not known, every root with live descendants is spared, as before.
         let mut spared = HashSet::new();
         let mut seen = HashSet::new();
         for &root in &roots {
@@ -613,7 +615,10 @@ impl Core {
                 }
                 signal_process(*pid, sig, |p| process_start(p).as_ref() == Some(started));
             }
-            if sig == libc::SIGKILL && under.iter().any(|(_, s)| s.is_some()) {
+            if sig == libc::SIGKILL
+                && (leader.is_none() || leader == Some(root))
+                && under.iter().any(|(_, s)| s.is_some())
+            {
                 spared.insert(root);
             }
         }
@@ -664,7 +669,8 @@ impl Core {
         let mut pids = job_processes(&job.token);
         if job.leader_alive_by_pid() {
             let shim = job.pid.expect("alive means known") as i32;
-            pids.extend(descendants(shim).into_iter().map(|(p, _)| p));
+            // Not zombies: nothing runs in them.
+            pids.extend(descendants(shim).into_iter().filter(|(_, start)| start.is_some()).map(|(p, _)| p));
             pids.retain(|&p| p != shim);
         }
         pids.sort_unstable();
@@ -701,7 +707,8 @@ impl Core {
             return Ok(());
         }
         let pids = Self::left_pids(job);
-        let cpu: f64 = pids.iter().map(|&p| cpu_seconds(p)).sum();
+        // With the supervisor: what ends is reaped by it or by one still here, and counted on.
+        let cpu: f64 = pids.iter().chain(job.pid.map(|p| p as i32).as_ref()).map(|&p| cpu_seconds(p)).sum();
         let (since, cpu_then) = *self.quiet_since.entry(id).or_insert_with(|| (mono(), cpu));
         let span = mono() - since;
         if span < self.cfg.left_quiet {

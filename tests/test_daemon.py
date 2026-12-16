@@ -432,6 +432,12 @@ class DaemonTest(unittest.TestCase):
         return subprocess.run([KWB, *args], env=self.d.env(),
                               capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
 
+    def test_a_forced_stop_kills_a_loop_that_keeps_starting_children(self):
+        a = self.d.submit(["sh", "-c", "trap '' TERM; while :; do sleep 0.2; done"])
+        until(lambda: self.state(a) == "running")
+        self.d.post(f"/jobs/{a}/cancel", {"force": True})
+        until(lambda: self.state(a) == "cancelled")
+
     def test_wait_returns_the_jobs_exit_code_or_75_while_it_still_runs(self):
         a = self.d.submit(["sh", "-c", "sleep 2.5; exit 4"])
         self.assertEqual(self.kwb("wait", str(a), "--timeout", "1s").returncode, 75)
@@ -1244,6 +1250,12 @@ class LeftTest(unittest.TestCase):
 
     def test_what_works_on_the_cpu_keeps_the_turn(self):
         a = self.d.submit(["sh", "-c", "(while :; do :; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
+
+    def test_short_children_one_after_another_keep_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do timeout 0.4 sh -c 'while :; do :; done'; done) & exit 0"])
         until(lambda: self.d.job(a)["main_ended"])
         time.sleep(4)
         self.assertEqual(self.state(a), "running")  # tearDown stops it
