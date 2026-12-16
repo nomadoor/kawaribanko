@@ -707,8 +707,15 @@ impl Core {
             return Ok(());
         }
         let pids = Self::left_pids(job);
-        // With the supervisor: what ends is reaped by it or by one still here, and counted on.
-        let cpu: f64 = pids.iter().chain(job.pid.map(|p| p as i32).as_ref()).map(|&p| cpu_seconds(p)).sum();
+        // With the supervisor: what ends is reaped by it or by one still here, and counted on. A
+        // zombie not reaped yet still holds its own time.
+        let mut counted = pids.clone();
+        if job.leader_alive_by_pid() {
+            let shim = job.pid.expect("alive means known") as i32;
+            counted.push(shim);
+            counted.extend(descendants(shim).into_iter().filter(|(_, start)| start.is_none()).map(|(p, _)| p));
+        }
+        let cpu: f64 = counted.iter().map(|&p| cpu_seconds(p)).sum();
         let (since, cpu_then) = *self.quiet_since.entry(id).or_insert_with(|| (mono(), cpu));
         let span = mono() - since;
         if span < self.cfg.left_quiet {
