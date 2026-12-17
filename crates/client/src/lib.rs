@@ -9,6 +9,8 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+pub mod ask;
+
 pub use kawaribanko_proto as proto;
 pub use kawaribanko_proto::CLIENT_HEADER;
 
@@ -253,6 +255,18 @@ pub fn config_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| user_home().join(".config"))
         .join("kawaribanko")
+}
+
+/// Sets `key = "value"` in `config.toml`, keeping its other lines.
+pub fn set_config_value(key: &str, value: &str) -> std::io::Result<()> {
+    let dir = config_dir();
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join("config.toml");
+    let old = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut lines: Vec<String> =
+        old.lines().filter(|l| l.split_once('=').is_none_or(|(k, _)| k.trim() != key)).map(str::to_string).collect();
+    lines.push(format!("{key} = \"{value}\""));
+    std::fs::write(&path, lines.join("\n") + "\n")
 }
 
 /// One `key = "value"` line of `config.toml`. Only flat string values: the file is kwb's own.

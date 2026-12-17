@@ -1504,6 +1504,43 @@ class EnglishTest(unittest.TestCase):
         self.assertIn("#1 succeeded, exit code 0", self.kwb("show", "1").stdout)
 
 
+class SetupTest(unittest.TestCase):
+    """`kwb setup` and `kwb doctor`, with the integrations' own setup and doctor."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.config = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.config, True)
+
+    def kwb(self, *args):
+        env = dict(self.d.env(), XDG_CONFIG_HOME=str(self.config), CLAUDE_CONFIG_DIR=str(self.config / "claude"))
+        env.pop("KAWARIBANKO_LANG")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_setup_writes_the_language_and_sets_up_claude_code(self):
+        out = self.kwb("setup", "--yes", "--lang", "en")
+        self.assertIn('lang = "en"', (self.config / "kawaribanko" / "config.toml").read_text())
+        settings = json.loads((self.config / "claude" / "settings.json").read_text())
+        hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("kwb-claude", hook)
+        self.assertIn("kwb-claude", settings["statusLine"]["command"])
+        self.assertIn("✓", out.stdout)
+        doctor = self.kwb("doctor")
+        self.assertIn("✓ the hook", doctor.stdout)
+        again = self.kwb("setup", "--yes")
+        self.assertIn("set up already", again.stdout)
+
+    def test_an_old_comfy_registration_is_fixed(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "/old/kwb", "__comfy-free", "--host", "127.0.0.1",
+                 "--port", "8188")
+        self.assertNotEqual(self.kwb("comfy", "doctor").returncode, 0)
+        self.assertEqual(self.kwb("comfy", "setup").returncode, 0)
+        release = self.kwb("holder", "ComfyUI 127.0.0.1:8188").stdout.split()
+        self.assertTrue(release[0].endswith("kwb-comfy"), release)
+        self.assertEqual(release[1:], ["__free", "--host", "127.0.0.1", "--port", "8188"])
+
+
 class IntegrationTest(unittest.TestCase):
     """`kwb NAME` runs the program kwb-NAME, as git does."""
 

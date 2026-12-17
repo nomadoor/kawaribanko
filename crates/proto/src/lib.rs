@@ -106,6 +106,15 @@ pub struct Status {
     /// Servers started with `kwb serve` that are up: holders, out of the queue.
     #[serde(default)]
     pub serving: Vec<JobView>,
+    /// The daemon's own version and process, so a client can tell an old daemon left running.
+    #[serde(default)]
+    pub daemon: Option<DaemonInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub version: String,
+    pub pid: u32,
 }
 
 /// One job in full (`GET /jobs/ID`), without its environment or token.

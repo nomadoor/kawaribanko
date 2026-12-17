@@ -195,6 +195,17 @@ enum Cmd {
         #[arg(long)]
         force: bool,
     },
+    /// Set kawaribanko up on this machine: language, GPU, the queue, and each integration
+    Setup {
+        /// Answer yes to every question
+        #[arg(long)]
+        yes: bool,
+        /// The language: en or ja
+        #[arg(long)]
+        lang: Option<String>,
+    },
+    /// Check what kawaribanko needs, and say what is wrong
+    Doctor,
     /// Run the queue in the foreground
     Daemon,
     /// The line protocol for the Windows widget (the widget starts it)
@@ -246,6 +257,10 @@ const HELP_JA: &[(&str, &str, &str)] = &[
     ("auto", "", "自動の並べ方に戻す"),
     ("cancel", "", "取り消す"),
     ("cancel", "force", "SIGTERMで止まらない作業をSIGKILLで落とす"),
+    ("setup", "", "このマシンで使えるようにする（言語、GPU、窓口、それぞれの連携）"),
+    ("setup", "yes", "どの問いにも、はいと答える"),
+    ("setup", "lang", "言語（en か ja）"),
+    ("doctor", "", "要るものを確かめ、どこが悪いかを言う"),
     ("daemon", "", "窓口を前で動かす"),
 ];
 
@@ -359,9 +374,10 @@ fn daemon_up() -> bool {
     matches!(call_raw("GET", "/status", None, 1.0), Ok(v) if v.get("gpu").is_some() && v.get("queue").is_some())
 }
 
-fn ensure_daemon() {
+/// Starts the daemon unless it is up; says why when it cannot.
+pub fn start_daemon() -> Result<(), String> {
     if daemon_up() {
-        return;
+        return Ok(());
     }
     let home = daemon::home();
     daemon::prepare_home(&home);
@@ -369,10 +385,12 @@ fn ensure_daemon() {
     if std::fs::metadata(&log).is_ok_and(|m| m.len() > DAEMON_LOG_MAX) {
         let _ = std::fs::rename(&log, home.join("daemon.log.1")); // one old generation is kept
     }
-    let out = std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap_or_else(|e| {
-        fail(t!("kawaribanko: {} に書けない: {e}", "kawaribanko: cannot write {}: {e}", log.display()))
-    });
-    let err = out.try_clone().unwrap_or_else(|e| fail(format!("kawaribanko: {e}")));
+    let out = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(&log)
+        .map_err(|e| t!("kawaribanko: {} に書けない: {e}", "kawaribanko: cannot write {}: {e}", log.display()))?;
+    let err = out.try_clone().map_err(|e| format!("kawaribanko: {e}"))?;
     let mut command = Command::new("/proc/self/exe");
     command.arg0("kwb");
     command.arg("daemon").stdin(Stdio::null()).stdout(out).stderr(err).current_dir(&home).env_clear().envs(daemon_env(
@@ -390,19 +408,25 @@ fn ensure_daemon() {
         });
     }
     if let Err(e) = command.spawn() {
-        fail(t!("kawaribanko: 窓口を起こせなかった: {e}", "kawaribanko: could not start the queue: {e}"));
+        return Err(t!("kawaribanko: 窓口を起こせなかった: {e}", "kawaribanko: could not start the queue: {e}"));
     }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
         if daemon_up() {
-            return;
+            return Ok(());
         }
     }
-    fail(t!(
+    Err(t!(
         "kawaribanko: 窓口が起動しなかった。{} を見て",
         "kawaribanko: the queue did not start; see {}",
         log.display()
-    ));
+    ))
+}
+
+pub fn ensure_daemon() {
+    if let Err(why) = start_daemon() {
+        fail(why);
+    }
 }
 
 pub fn parse_duration(text: &str) -> Result<f64, String> {
@@ -1303,6 +1327,8 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
     match cli.command {
         Cmd::Daemon => daemon::serve(),
         Cmd::External(words) => external(words),
+        Cmd::Setup { yes, lang } => crate::setup::setup(yes, lang),
+        Cmd::Doctor => crate::setup::doctor(),
         Cmd::Run { label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, cmd } => {
             cmd_run(label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, None, cmd)
         }
@@ -1371,7 +1397,14 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                 }
                 Cmd::Cancel { id, force } => cmd_cancel(id, force),
                 Cmd::Feed => crate::feed::run(),
-                Cmd::Daemon | Cmd::Run { .. } | Cmd::Serve { .. } | Cmd::External(_) => unreachable!(),
+                Cmd::Daemon
+                | Cmd::Run { .. }
+                | Cmd::Serve { .. }
+                | Cmd::External(_)
+                | Cmd::Setup { .. }
+                | Cmd::Doctor => {
+                    unreachable!()
+                }
             }
         }
     }

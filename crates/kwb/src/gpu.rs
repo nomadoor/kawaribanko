@@ -107,6 +107,11 @@ pub fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<St
 }
 
 /// Where a program is on PATH: the first match that is a file this user may run.
+/// Whether `dir/name` is a program this user may run.
+pub fn which_in_dir(dir: &Path, name: &str) -> bool {
+    which_in(name, dir.as_os_str()).is_some()
+}
+
 pub fn which(name: &str) -> Option<String> {
     which_in(name, &std::env::var_os("PATH")?)
 }
@@ -122,7 +127,7 @@ fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<String> {
 
 const QUERY: &str = "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit";
 
-fn smi() -> String {
+pub fn smi() -> String {
     which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into())
 }
 

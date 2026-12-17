@@ -3,11 +3,14 @@
 //!   kwb claude hook    the PreToolUse hook: refuses GPU work started outside the queue
 //!   kwb claude line    the status line: the queue in one line
 //!   kwb claude rules   the rules the hook goes by, and what is wrong with your file
+//!   kwb claude setup   puts the hook and the status line in Claude Code's settings.json
+//!   kwb claude doctor  checks they are there
 //!
 //! It reaches the daemon only through its public door (`GET /status`).
 
 mod hook;
 mod line;
+mod setup;
 
 use kawaribanko_client::t;
 
@@ -17,12 +20,14 @@ fn main() {
         Some("hook") => hook::main(),
         Some("line") => line::main(),
         Some("rules") => rules(),
+        Some("setup") => setup::setup(args.iter().any(|a| a == "--yes")),
+        Some("doctor") => setup::doctor(),
         Some("-V" | "--version") => {
             println!("kwb-claude {}", env!("CARGO_PKG_VERSION"));
             0
         }
         _ => {
-            eprintln!("usage: kwb claude hook | line | rules");
+            eprintln!("usage: kwb claude hook | line | rules | setup [--yes] | doctor");
             2
         }
     };

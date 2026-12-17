@@ -26,7 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kawaribanko_proto::{
-    state_words, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status, CLIENT_HEADER,
+    state_words, DaemonInfo, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status,
+    CLIENT_HEADER,
 };
 use rusqlite::params;
 use serde_json::{json, Map, Value};
@@ -1417,6 +1418,7 @@ impl Core {
                 .iter()
                 .map(|j| Self::view(j, Estimate::unknown()))
                 .collect(),
+            daemon: Some(DaemonInfo { version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id() }),
         })
     }
 

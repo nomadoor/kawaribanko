@@ -8,6 +8,7 @@ mod gpu;
 mod http;
 mod order;
 mod procs;
+mod setup;
 mod shim;
 mod store;
 

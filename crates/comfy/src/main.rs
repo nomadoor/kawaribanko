@@ -56,6 +56,8 @@ fn main() {
     let code = match args.get(1).and_then(|a| a.to_str()) {
         Some("__run") => comfy::main(&args[2..]),
         Some("__free") => comfy::free_main(&args[2..]),
+        Some("setup") => holders(true),
+        Some("doctor") => holders(false),
         _ => queue(Args::parse()),
     };
     std::process::exit(code);
@@ -142,4 +144,42 @@ fn queue(a: Args) -> i32 {
     let e = run.exec();
     eprintln!("{}", t!("kawaribanko: {} を起こせない: {e}", "kawaribanko: cannot start {}: {e}", kwb.display()));
     1
+}
+
+/// The ComfyUIs registered as holders whose release command is not this program's `__free`
+/// (one of an older kwb, or of a kwb-comfy since moved): with `fix`, registered again.
+fn holders(fix: bool) -> i32 {
+    use kawaribanko_client::ask::report;
+    let Ok((200, all)) = client::call("GET", "/holders", None, Duration::from_secs(5)) else {
+        report(
+            true,
+            &t!("窓口が動いていないので、登録は見ない", "the queue is not running; registrations not checked"),
+        );
+        return 0;
+    };
+    let me = me();
+    let mut ok = true;
+    for (name, argv) in all.as_object().into_iter().flatten() {
+        let Some(place) = name.strip_prefix("ComfyUI ") else { continue };
+        let words: Vec<&str> = argv.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        if words.first() == Some(&me.as_str()) && words.get(1) == Some(&"__free") {
+            report(true, name);
+            continue;
+        }
+        let Some((host, port)) = place.rsplit_once(':') else { continue };
+        if fix && post("/holders", &json!({"name": name, "release": [&me, "__free", "--host", host, "--port", port]})) {
+            report(true, &t!("{name} の下ろし方をこの kwb-comfy にした", "{name} is let go by this kwb-comfy now"));
+        } else {
+            ok = false;
+            report(
+                false,
+                &t!(
+                    "{name} の下ろし方が古い（{}）。kwb comfy setup で直す",
+                    "{name} has an old release command ({}); kwb comfy setup fixes it",
+                    words.join(" ")
+                ),
+            );
+        }
+    }
+    i32::from(!ok)
 }

@@ -1,0 +1,270 @@
+//! `kwb setup` and `kwb doctor`: getting kawaribanko going on a new machine, and finding what
+//! is wrong on one where it does not go. Everything about other software (Claude Code,
+//! ComfyUI) is left to the integrations: `kwb-NAME setup` and `kwb-NAME doctor`.
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use kawaribanko_client::ask::{choose, confirm, report};
+use kawaribanko_client::{config_value, set_config_value, t};
+use kawaribanko_proto::Status;
+
+use crate::gpu;
+
+fn wsl() -> bool {
+    Path::new("/dev/dxg").exists() || std::env::var_os("WSL_DISTRO_NAME").is_some()
+}
+
+/// The integrations: `kwb-NAME` programs beside this kwb and on PATH, one per name (beside first).
+pub fn integrations() -> Vec<(String, PathBuf)> {
+    let mut dirs: Vec<PathBuf> =
+        std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
+    if let Some(path) = std::env::var_os("PATH") {
+        dirs.extend(std::env::split_paths(&path));
+    }
+    let mut found: Vec<(String, PathBuf)> = Vec::new();
+    for dir in dirs {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut here: Vec<(String, PathBuf)> = entries
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().to_str()?.strip_prefix("kwb-")?.to_string();
+                // kwb-winrun.exe is kwb's own Windows helper, not an integration.
+                let usable = !name.contains('.') && gpu::which_in_dir(&dir, &format!("kwb-{name}"));
+                usable.then(|| (name, e.path()))
+            })
+            .collect();
+        here.sort();
+        for (name, path) in here {
+            if !found.iter().any(|(n, _)| *n == name) {
+                found.push((name, path));
+            }
+        }
+    }
+    found
+}
+
+fn run_integration(path: &Path, what: &str, yes: bool) -> bool {
+    let mut c = Command::new(path);
+    c.arg(what).env("KWB", crate::cli::me());
+    if yes {
+        c.arg("--yes");
+    }
+    c.status().is_ok_and(|s| s.success())
+}
+
+/// The GPU's name and driver, as nvidia-smi says.
+fn gpu_name() -> Option<String> {
+    if std::env::var_os("KAWARIBANKO_FAKE_GPU").is_some_and(|v| !v.is_empty()) {
+        return Some("fake GPU (KAWARIBANKO_FAKE_GPU)".into());
+    }
+    let out = gpu::output_within(
+        &gpu::smi(),
+        &["--query-gpu=name,driver_version", "--format=csv,noheader"],
+        Duration::from_secs(10),
+    )?;
+    let line = out.lines().next()?.trim().to_string();
+    (!line.is_empty()).then_some(line)
+}
+
+fn daemon_status() -> Option<Status> {
+    let (code, v) = kawaribanko_client::call("GET", "/status", None, Duration::from_secs(2)).ok()?;
+    (code == 200).then(|| serde_json::from_value(v).ok()).flatten()
+}
+
+/// A daemon of another version, left running from before an update.
+fn old_daemon(s: &Status) -> Option<(String, u32)> {
+    let d = s.daemon.as_ref();
+    let version = d.map(|d| d.version.clone()).unwrap_or_else(|| t!("不明（古い）", "unknown (old)"));
+    (version != env!("CARGO_PKG_VERSION")).then(|| (version, d.map(|d| d.pid).unwrap_or(0)))
+}
+
+/// Stops the daemon and starts this version. Jobs that run go on: they live under their
+/// supervisors, and the new daemon takes them over.
+fn restart(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: a plain signal to a pid the daemon gave for itself.
+    unsafe { libc::kill(pid as i32, libc::SIGTERM) };
+    let until = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < until && daemon_status().is_some() {
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    let _ = crate::cli::start_daemon();
+    daemon_status().and_then(|s| s.daemon).is_some_and(|d| d.version == env!("CARGO_PKG_VERSION"))
+}
+
+pub fn setup(yes: bool, lang: Option<String>) -> i32 {
+    // Language first: everything after speaks it (from the next run of kwb on).
+    let lang = lang.or_else(|| config_value("lang")).unwrap_or_else(|| {
+        let default = if kawaribanko_client::ja() { "ja" } else { "en" };
+        choose("Language / 言語", &["en", "ja"], default, yes)
+    });
+    match set_config_value("lang", &lang) {
+        Ok(()) => {
+            report(true, &format!("lang = {lang} ({})", kawaribanko_client::config_dir().join("config.toml").display()))
+        }
+        Err(e) => report(false, &format!("config.toml: {e}")),
+    }
+    let mut ok = true;
+    match (gpu_name(), gpu::read_sample()) {
+        (Some(name), Some(_)) => report(true, &format!("GPU: {name}")),
+        _ => {
+            ok = false;
+            report(
+                false,
+                &t!(
+                    "GPUが読めない。nvidia-smi が動くか確かめて（NVIDIAのGPUとドライバーが要る）",
+                    "cannot read the GPU. Check that nvidia-smi works (an NVIDIA GPU and its driver are needed)"
+                ),
+            );
+        }
+    }
+    if let Err(why) = crate::cli::start_daemon() {
+        report(false, &why);
+    }
+    match daemon_status() {
+        Some(s) => match old_daemon(&s) {
+            Some((v, pid)) => {
+                let q = t!(
+                    "動いている窓口は古い版（{v}、pid {pid}）。起こし直す？（走っている作業は続く）",
+                    "the queue that runs is an old version ({v}, pid {pid}). Restart it? (running jobs go on)"
+                );
+                if confirm(&q, yes) && restart(pid) {
+                    report(true, &t!("窓口を起こし直した", "restarted the queue"));
+                } else {
+                    report(false, &t!("窓口は古い版のまま", "the queue is still the old version"));
+                }
+            }
+            None => report(true, &t!("窓口が動いている", "the queue runs")),
+        },
+        None => {
+            ok = false;
+            report(
+                false,
+                &t!("窓口が起きない。kwb doctor で詳しく見る", "the queue does not start; kwb doctor tells more"),
+            );
+        }
+    }
+    if wsl() {
+        windows_helper(true);
+    }
+    for (name, path) in integrations() {
+        println!("-- kwb {name}");
+        ok &= run_integration(&path, "setup", yes);
+    }
+    if wsl() {
+        println!(
+            "{}",
+            t!(
+                "Windowsのウィジェットは、Releases の kawaribanko の setup.exe を Windows で開いて入れる",
+                "For the Windows widget, run the kawaribanko setup .exe from the Releases page on Windows"
+            )
+        );
+    }
+    i32::from(!ok)
+}
+
+/// Inside WSL: whether kwb-winrun.exe is where the supervisor looks for it.
+fn windows_helper(say: bool) -> bool {
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(crate::shim::HELPER)));
+    let found =
+        beside.filter(|p| p.is_file()).map(|p| p.display().to_string()).or_else(|| gpu::which(crate::shim::HELPER));
+    if say {
+        match &found {
+            Some(p) => report(true, &format!("{}: {p}", crate::shim::HELPER)),
+            None => report(
+                false,
+                &t!(
+                    "{} がない。Windowsのプログラム（.exe）が起こしたプロセスを待てず、止められない。kwb と同じ場所に置く",
+                    "no {}: what Windows programs (.exe) start can be neither waited for nor stopped. Put it beside kwb",
+                    crate::shim::HELPER
+                ),
+            ),
+        }
+    }
+    found.is_some()
+}
+
+pub fn doctor() -> i32 {
+    let mut ok = true;
+    let mut check = |good: bool, what: String| {
+        ok &= good;
+        report(good, &what);
+    };
+    println!("kwb {}", env!("CARGO_PKG_VERSION"));
+    let lang = config_value("lang");
+    check(
+        true,
+        format!("lang: {}", lang.unwrap_or_else(|| t!("（設定なし。ロケールから）", "(not set; from the locale)"))),
+    );
+    let smi = gpu::smi();
+    match (gpu_name(), gpu::read_sample()) {
+        (Some(name), Some(s)) => check(true, format!("GPU: {name} ({smi}), util {}%", s.util)),
+        _ => check(false, t!("GPUが読めない（{smi}）", "cannot read the GPU ({smi})")),
+    }
+    let home = kawaribanko_client::home();
+    {
+        use std::os::unix::fs::MetadataExt;
+        match std::fs::metadata(&home) {
+            Ok(m) => check(
+                m.uid() == kawaribanko_client::uid() && m.mode() & 0o077 == 0,
+                t!(
+                    "状態のフォルダ: {} （自分だけが開ける必要がある）",
+                    "state folder: {} (must be yours alone)",
+                    home.display()
+                ),
+            ),
+            Err(_) => check(
+                true,
+                t!(
+                    "状態のフォルダはまだない（最初の kwb で作る）: {}",
+                    "no state folder yet (the first kwb makes it): {}",
+                    home.display()
+                ),
+            ),
+        }
+    }
+    match daemon_status() {
+        Some(s) => {
+            match old_daemon(&s) {
+                Some((v, pid)) => check(
+                    false,
+                    t!(
+                        "窓口が古い版（{v}、pid {pid}）。kwb setup で起こし直せる",
+                        "the queue is an old version ({v}, pid {pid}); kwb setup restarts it"
+                    ),
+                ),
+                None => check(
+                    true,
+                    t!("窓口が動いている（pid {}）", "the queue runs (pid {})", s.daemon.map(|d| d.pid).unwrap_or(0)),
+                ),
+            }
+            let state =
+                serde_json::to_value(s.gpu.state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
+            check(state != "unmeasurable", format!("GPU: {state}"));
+        }
+        None => {
+            let log = home.join("daemon.log");
+            check(
+                true,
+                t!(
+                    "窓口は動いていない（次の kwb で起きる）。うまく起きなければ {} を見る",
+                    "the queue is not running (the next kwb starts it); if it fails, see {}",
+                    log.display()
+                ),
+            );
+        }
+    }
+    if wsl() {
+        let found = windows_helper(true);
+        ok &= found;
+    }
+    for (name, path) in integrations() {
+        println!("-- kwb {name} ({})", path.display());
+        ok &= run_integration(&path, "doctor", false);
+    }
+    i32::from(!ok)
+}
