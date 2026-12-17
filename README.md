@@ -5,7 +5,7 @@
 ## 使い方
 
 ```bash
-cargo install --git https://github.com/nomadoor/kawaribanko kwb
+cargo install --git https://github.com/nomadoor/kawaribanko kwb kwb-comfy kwb-claude
 kwb run --label "turntable 1-24" --key "turntable-cycles-1080p-24f" -- blender.exe -b scene.blend -f 1..24
 kwb status
 ```
@@ -40,13 +40,13 @@ kwb status
 
 ### Claude Code のフック
 
-`kwb hook` は Claude Code の PreToolUse フック。Bash で窓口を通さずにGPUの作業を始めようとすると、断って `kwb run` の使い方を返す。`~/.claude/settings.json` に入れる。
+`kwb claude hook` は Claude Code の PreToolUse フック（中身は別の実行ファイル `kwb-claude`）。Bash で窓口を通さずにGPUの作業を始めようとすると、断って `kwb run` の使い方を返す。`~/.claude/settings.json` に入れる。
 
 ```json
 {
   "hooks": {
     "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 10,
-      "command": "[ -x \"$HOME/.cargo/bin/kwb\" ] && \"$HOME/.cargo/bin/kwb\" hook || true"}]}]
+      "command": "[ -x \"$HOME/.cargo/bin/kwb-claude\" ] && \"$HOME/.cargo/bin/kwb-claude\" hook || true"}]}]
   }
 }
 ```
@@ -55,7 +55,7 @@ kwb status
 
 ### Claude Code のステータスライン
 
-`kwb line` は窓口を一行で出す。いつも見ている Claude Code の入力欄の下に、空くまでの残りが出る。
+`kwb claude line` は窓口を一行で出す。いつも見ている Claude Code の入力欄の下に、空くまでの残りが出る。
 
 ```text
 GPU ComfyUI krea2 · 残り3分 · 待ち2
@@ -70,20 +70,20 @@ GPU 空き
 {
   "statusLine": {
     "type": "command",
-    "command": "[ -x \"$HOME/.cargo/bin/kwb\" ] && \"$HOME/.cargo/bin/kwb\" line || true",
+    "command": "[ -x \"$HOME/.cargo/bin/kwb-claude\" ] && \"$HOME/.cargo/bin/kwb-claude\" line || true",
     "refreshInterval": 5
   }
 }
 ```
 
-- 断るのは、Blenderのレンダリング（`-b`、`-f`、`-a`）、学習（`train*.py`、`torchrun`、`accelerate launch`、`ns-train`）、NVENCを使う ffmpeg、ComfyUIの `/prompt` へのPOST
+- 断るのは、Blenderのレンダリング（`-b`、`-f`、`-a`）、学習（`train*.py`、`torchrun`、`accelerate launch`、`ns-train`）、NVENCを使う ffmpeg、ComfyUIの `/prompt` へのPOST。この一覧は [`crates/claude/rules.toml`](crates/claude/rules.toml) にあり、`~/.config/kawaribanko/hook.toml` に同じ形で書けば足せる（`replace_defaults = true` で置き換え）。`kwb claude rules` で、いま効いている一覧と、自分のファイルが読めないときの理由が出る
 - `kwb` で始まるコマンド、`blender --version` のような軽いもの、読めない入力は通す
 - デーモンが動いていないときは何も断らない。窓口が止まっているあいだは邪魔をしない
 - 名前で見ているだけなので、すり抜ける書き方はいくらでもある。守らせる仕組みではなく、忘れたときに思い出させるためのもの
 
 ## ComfyUIの生成
 
-ComfyUIはいつも立っているサーバーなので、`kwb run curl ...` で包むと curl がすぐ終わり、生成は窓口の外で続いてしまう。`kwb comfy` は、ワークフローを投げてから自分の `prompt_id` が終わるまでを一つの作業にする。
+`kwb comfy` の中身は別の実行ファイル `kwb-comfy`。ComfyUIはいつも立っているサーバーなので、`kwb run curl ...` で包むと curl がすぐ終わり、生成は窓口の外で続いてしまう。`kwb comfy` は、ワークフローを投げてから自分の `prompt_id` が終わるまでを一つの作業にする。
 
 - ワークフローは、ComfyUIの「Export (API)」で保存したもの。画面用の形は断る
 - 投げる前に、ポートと印（`extra_data` の `kawaribanko`）をログに書く。投げた返事が来なかったときは、キューと履歴を印で探す。見つからなくても投げ直さない（同じ生成が二つ走るから）
@@ -197,10 +197,10 @@ cargo build --release --manifest-path \\wsl.localhost\Ubuntu\home\<you>\kawariba
 | 場所 | 中身 |
 |---|---|
 | `crates/proto` | デーモンが返す JSON の型（`status`、`jobs/ID`、`users`）。CLI と窓が同じ型を使う |
-| `crates/kwb` | デーモン、CLI、作業の監督。順番（`order.rs`）、見込み（`estimate.rs`）、GPUの判定（`gpu.rs`）、/proc の見張り（`procs.rs`）、SQLite（`store.rs`）、HTTP（`http.rs`）、ComfyUIの進みを読む WebSocket（`ws.rs`） |
-| `crates/kwb/src/comfy.rs` | `kwb comfy` の中身（`kwb __comfy`）。ComfyUIに投げて、終わるまで見る。居座りとしての下ろし方（`kwb __comfy-free`） |
-| `crates/kwb/src/hook.rs` | `kwb hook`。Claude Code のフック。窓口の外のGPUの作業を断る |
-| `crates/kwb/src/line.rs` | `kwb line`。Claude Code のステータスラインに出す一行 |
+| `crates/client` | 窓口と話すためのライブラリ（状態フォルダ、秘密、ソケットでの一回の要求）。`kwb` と連携が使う |
+| `crates/kwb` | デーモン、CLI、作業の監督。順番（`order.rs`）、見込み（`estimate.rs`）、GPUの判定（`gpu.rs`）、/proc の見張り（`procs.rs`）、SQLite（`store.rs`）、HTTP（`http.rs`）。特定のソフトのことは知らない。`kwb 名前 ...` は、git と同じく PATH の上の `kwb-名前` を起こす |
+| `crates/comfy` | `kwb-comfy`（`kwb comfy`）。ComfyUIに投げて、終わるまで見る。進みを読む WebSocket、居座りとしての下ろし方（`kwb-comfy __free`）。本体とは `kwb run`、`/holders`、`/servers`、`/status` でだけ話す |
+| `crates/claude` | `kwb-claude`（`kwb claude hook / line / rules`）。Claude Code のフックとステータスライン。断る決まりは `rules.toml` |
 | `crates/kwb/src/feed.rs` | `kwb feed`。窓のための行の出入り口 |
 | `crates/winrun` | `kwb-winrun.exe`。Windowsのプログラムを Job Object の中で走らせる手伝い。Windows でだけビルドする |
 | `crates/widget` | Windowsの窓（Tauri 2）。Windows でだけビルドし、ルートの workspace には入れない。画面は `ui/`、見本は `design/widget.html` |

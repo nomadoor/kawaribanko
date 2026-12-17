@@ -1,4 +1,4 @@
-//! `kwb hook`: a Claude Code PreToolUse hook for the Bash tool.
+//! `kwb claude hook`: a Claude Code PreToolUse hook for the Bash tool.
 //!
 //! Reads the hook's JSON on stdin. When the command would start GPU work outside the window
 //! (not through `kwb run` or `kwb comfy`), it answers with a deny and says how to send it
@@ -8,6 +8,7 @@
 
 use std::io::Read;
 
+use serde::Deserialize;
 use serde_json::{json, Value};
 
 pub fn main() -> i32 {
@@ -28,7 +29,7 @@ pub fn main() -> i32 {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
-            "permissionDecisionReason": reason(what),
+            "permissionDecisionReason": reason(&what),
         }
     });
     println!("{out}");
@@ -37,11 +38,8 @@ pub fn main() -> i32 {
 
 /// A daemon that answers, not only a socket that takes the connection.
 fn window_open() -> bool {
-    let secret = crate::daemon::read_token(&crate::daemon::home()).unwrap_or_default();
-    let header = [(kawaribanko_proto::CLIENT_HEADER, secret.as_str())];
-    let path = crate::daemon::socket_path();
-    crate::http::call_unix(&path, "GET", "/status", &header, None, std::time::Duration::from_secs(2))
-        .is_ok_and(|r| r.status == 200)
+    kawaribanko_client::call("GET", "/status", None, std::time::Duration::from_secs(2))
+        .is_ok_and(|(code, _)| code == 200)
 }
 
 fn reason(what: &str) -> String {
@@ -53,9 +51,10 @@ fn reason(what: &str) -> String {
     )
 }
 
-/// What kind of GPU work the command starts outside the window, if any.
-pub fn gpu_work(command: &str) -> Option<&'static str> {
-    segments(command).into_iter().find_map(|words| judge(&words))
+/// What kind of GPU work the command starts outside the window, if any, by the rules in force.
+pub fn gpu_work(command: &str) -> Option<String> {
+    let rules = Rules::load().0;
+    segments(command).into_iter().find_map(|words| judge(&words, &rules))
 }
 
 /// Split a shell line into simple commands, each a list of words with quotes taken off.
@@ -188,7 +187,106 @@ fn base(word: &str) -> String {
 /// Words that run the next word as the program.
 const PREFIXES: &[&str] = &["sudo", "nohup", "time", "exec", "env", "nice", "stdbuf", "setsid", "timeout", "command"];
 
-fn judge(words: &[String]) -> Option<&'static str> {
+/// Tools that run a program in a project's environment: `uv run python train.py`.
+const RUNNERS: &[&str] = &["uv", "poetry", "pipenv", "conda", "pixi"];
+
+/// The rules that come with kwb-claude.
+pub const DEFAULT_RULES: &str = include_str!("../rules.toml");
+
+/// One kind of GPU work, told by its program and arguments. Every condition given must hold;
+/// `flags` and `contains` hold when any one of them does.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rule {
+    /// What the refusal calls it ("Blender rendering").
+    pub what: String,
+    /// Program names, without folder or `.exe`. `python` stands for python3, python3.11, py.
+    pub programs: Vec<String>,
+    /// Any of these arguments, exactly (before a `--`).
+    #[serde(default)]
+    pub flags: Vec<String>,
+    /// Any argument containing any of these.
+    #[serde(default)]
+    pub contains: Vec<String>,
+    /// The first argument (`accelerate launch`).
+    pub first: Option<String>,
+    /// For python: the script's file name (`train*.py`). `*` matches anything.
+    #[serde(default)]
+    pub scripts: Vec<String>,
+    /// For python: the module of `-m`, whole or its last part (`train*`).
+    #[serde(default)]
+    pub modules: Vec<String>,
+    /// For HTTP clients (curl, wget, http, xh): a POST to a URL whose path ends so (`/prompt`).
+    #[serde(default)]
+    pub posts_to: Vec<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleFile {
+    /// Leave out the rules that come with kwb-claude.
+    #[serde(default)]
+    replace_defaults: bool,
+    #[serde(default, rename = "rule")]
+    rules: Vec<Rule>,
+}
+
+pub struct Rules(pub Vec<Rule>);
+
+impl Rules {
+    /// The owner's file: `KAWARIBANKO_HOOK_RULES`, or `hook.toml` in the config folder.
+    pub fn path() -> std::path::PathBuf {
+        if let Some(p) = std::env::var_os("KAWARIBANKO_HOOK_RULES").filter(|p| !p.is_empty()) {
+            return p.into();
+        }
+        let config = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|p| !p.is_empty())
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| kawaribanko_client::user_home().join(".config"));
+        config.join("kawaribanko/hook.toml")
+    }
+
+    /// The rules in force, and what went wrong with the owner's file. A broken file never
+    /// blocks anyone: the rules that come with kwb-claude stay, and `kwb claude rules` says why.
+    pub fn load() -> (Rules, Option<String>) {
+        let defaults = parse(DEFAULT_RULES).expect("the default rules parse");
+        let path = Self::path();
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (Rules(defaults.rules), None),
+            Err(e) => return (Rules(defaults.rules), Some(format!("{}: {e}", path.display()))),
+        };
+        match parse(&text) {
+            Ok(own) if own.replace_defaults => (Rules(own.rules), None),
+            Ok(own) => (Rules(defaults.rules.into_iter().chain(own.rules).collect()), None),
+            Err(e) => (Rules(defaults.rules), Some(format!("{}: {e}", path.display()))),
+        }
+    }
+}
+
+fn parse(text: &str) -> Result<RuleFile, String> {
+    toml::from_str(text).map_err(|e| e.to_string())
+}
+
+/// `*` matches any run of characters; everything else matches itself, case ignored.
+fn glob(pattern: &str, text: &str) -> bool {
+    let (p, t) = (pattern.to_ascii_lowercase(), text.to_ascii_lowercase());
+    let parts: Vec<&str> = p.split('*').collect();
+    let [first, middle @ .., last] = parts.as_slice() else { return p == t };
+    if !t.starts_with(first) || t.len() < first.len() + last.len() || !t.ends_with(last) {
+        return false;
+    }
+    let mut rest = &t[first.len()..t.len() - last.len()];
+    for m in middle {
+        match rest.find(m) {
+            Some(i) => rest = &rest[i + m.len()..],
+            None => return false,
+        }
+    }
+    true
+}
+
+fn judge(words: &[String], rules: &Rules) -> Option<String> {
     let mut i = 0;
     while i < words.len() {
         let w = &words[i];
@@ -214,33 +312,57 @@ fn judge(words: &[String]) -> Option<&'static str> {
     }
     let program = words.get(i)?;
     let args = &words[i + 1..];
-    let name = base(program);
+    let mut name = base(program);
     // What follows `--` belongs to the program's own script (blender ... -- --help).
     let own = &args[..args.iter().position(|a| a == "--").unwrap_or(args.len())];
     let has = |flags: &[&str]| own.iter().any(|a| flags.contains(&a.as_str()));
-    if name != "kwb" && has(&["-h", "--help", "--version", "-V"]) && !matches!(name.as_str(), "curl" | "wget") {
+    let http = matches!(name.as_str(), "curl" | "wget" | "http" | "xh");
+    if name != "kwb" && has(&["-h", "--help", "--version", "-V"]) && !http {
         return None;
     }
-    match name.as_str() {
-        // Through the window already: whatever follows is kwb's to run.
-        "kwb" => None,
-        "blender" if has(&["-b", "--background", "-f", "--render-frame", "-a", "--render-anim"]) => {
-            Some("Blenderのレンダリング")
-        }
-        "torchrun" | "ns-train" | "deepspeed" => Some("学習"),
-        "accelerate" if args.first().map(String::as_str) == Some("launch") => Some("学習"),
-        n if is_python(n) => python(args),
-        "uv" | "poetry" | "pipenv" | "conda" | "pixi" if args.first().map(String::as_str) == Some("run") => {
-            // Their own options come before the program; the program keeps all of its own.
-            let from = args[1..].iter().position(|a| !a.starts_with('-')).map(|p| p + 1)?;
-            judge(&args[from..])
-        }
-        "ffmpeg" if args.iter().any(|a| a.contains("nvenc") || a.contains("cuvid") || a == "cuda") => {
-            Some("GPUを使う動画の書き出し")
-        }
-        "curl" | "wget" | "http" | "xh" if posts_prompt(args) => Some("ComfyUIへの生成"),
-        _ => None,
+    // Through the window already: whatever follows is kwb's to run.
+    if name == "kwb" || name.starts_with("kwb-") {
+        return None;
     }
+    if RUNNERS.contains(&name.as_str()) && args.first().map(String::as_str) == Some("run") {
+        // Their own options come before the program; the program keeps all of its own.
+        let from = args[1..].iter().position(|a| !a.starts_with('-')).map(|p| p + 1)?;
+        return judge(&args[from..], rules);
+    }
+    if is_python(&name) {
+        name = "python".into();
+    }
+    let target = (name == "python").then(|| python_target(args));
+    rules.0.iter().find(|r| matches(r, &name, args, own, target.as_ref())).map(|r| r.what.clone())
+}
+
+fn matches(r: &Rule, name: &str, args: &[String], own: &[String], target: Option<&PyTarget>) -> bool {
+    if !r.programs.iter().any(|p| p.eq_ignore_ascii_case(name)) {
+        return false;
+    }
+    if r.first.as_ref().is_some_and(|f| args.first() != Some(f)) {
+        return false;
+    }
+    if !(r.flags.is_empty() && r.contains.is_empty())
+        && !own.iter().any(|a| r.flags.contains(a))
+        && !args.iter().any(|a| r.contains.iter().any(|c| a.contains(c.as_str())))
+    {
+        return false;
+    }
+    if !(r.scripts.is_empty() && r.modules.is_empty()) {
+        let hit = match target {
+            Some(PyTarget::Module(m)) => {
+                let last = m.rsplit('.').next().unwrap_or(m);
+                r.modules.iter().any(|g| glob(g, m) || glob(g, last))
+            }
+            Some(PyTarget::Script(s)) => r.scripts.iter().any(|g| glob(g, s)),
+            _ => false,
+        };
+        if !hit {
+            return false;
+        }
+    }
+    r.posts_to.is_empty() || posts_to(args, &r.posts_to)
 }
 
 fn is_python(name: &str) -> bool {
@@ -249,36 +371,36 @@ fn is_python(name: &str) -> bool {
         || (name.starts_with("python") && name[6..].chars().all(|c| c.is_ascii_digit() || c == '.'))
 }
 
-fn python(args: &[String]) -> Option<&'static str> {
+/// What a python command runs: a module, a script, or neither (`-c`, the prompt).
+enum PyTarget {
+    Module(String),
+    Script(String),
+    Other,
+}
+
+fn python_target(args: &[String]) -> PyTarget {
     let mut it = args.iter();
     while let Some(a) = it.next() {
         if a == "-m" {
-            let module = it.next()?;
-            return match module.as_str() {
-                "torch.distributed.run" | "torch.distributed.launch" => Some("学習"),
-                "accelerate.commands.launch" => Some("学習"),
-                m if m.rsplit('.').next().is_some_and(|last| last.starts_with("train")) => Some("学習"),
-                _ => None,
-            };
+            return it.next().map(|m| PyTarget::Module(m.clone())).unwrap_or(PyTarget::Other);
         }
         if a == "-c" {
-            return None;
+            return PyTarget::Other;
         }
         if a.starts_with('-') {
             continue;
         }
-        let script = base(a);
-        return (script.starts_with("train") && script.ends_with(".py")).then_some("学習");
+        return PyTarget::Script(base(a));
     }
-    None
+    PyTarget::Other
 }
 
-/// A request that queues a ComfyUI prompt: a POST (data or -X POST) to …/prompt.
-fn posts_prompt(args: &[String]) -> bool {
-    let to_prompt = args.iter().any(|a| {
+/// A POST (data or -X POST) to a URL whose path ends with one of `ends`.
+fn posts_to(args: &[String], ends: &[String]) -> bool {
+    let to = args.iter().any(|a| {
         let path = a.split(['?', '#']).next().unwrap_or(a).trim_end_matches('/');
         (path.starts_with("http") || path.contains(':') || path.starts_with("localhost") || path.starts_with("127."))
-            && (path.ends_with("/prompt") || path.ends_with("/api/prompt"))
+            && ends.iter().any(|e| path.ends_with(e.trim_end_matches('/')))
     });
     // curl -G sends the data in the URL: a GET.
     if args.iter().any(|a| a == "-G" || a == "--get") {
@@ -296,12 +418,12 @@ fn posts_prompt(args: &[String]) -> bool {
             || a.eq_ignore_ascii_case("-xpost")
             || a.eq_ignore_ascii_case("--method=post")
     });
-    to_prompt && posts
+    to && posts
 }
 
 #[cfg(test)]
 mod tests {
-    use super::gpu_work;
+    use super::*;
 
     #[test]
     fn gpu_work_outside_the_window_is_caught() {
@@ -336,6 +458,7 @@ mod tests {
             "kwb run --label render -- blender -b scene.blend -f 1",
             "~/.cargo/bin/kwb run -- python train.py",
             "kwb comfy wf.json --port 8188",
+            "kwb-comfy wf.json --port 8188",
             "blender --version",
             "python script.py",
             "python -c 'import torch; print(torch.cuda.is_available())'",

@@ -1,8 +1,8 @@
-//! `kwb line`: the window in one short line, for a status line (Claude Code's `statusLine`).
+//! `kwb claude line`: the window in one short line, for a status line (Claude Code's `statusLine`).
 //! It only asks: when the daemon is not up it prints nothing and never starts one, and it gives
 //! up quickly, because a slow status line holds the next one back.
 
-use kawaribanko_proto::Status;
+use kawaribanko_client::proto::Status;
 
 fn label_of(label: Option<&str>, cmd: &[String]) -> String {
     let name = label.map(str::to_string).unwrap_or_else(|| cmd.join(" "));
@@ -26,7 +26,7 @@ pub fn line_of(s: &Status) -> String {
         .min_by(|a, b| a.remaining.unwrap_or(f64::INFINITY).total_cmp(&b.remaining.unwrap_or(f64::INFINITY)));
     if let Some(r) = soonest {
         let more = if s.running.len() > 1 { format!(" ほか{}", s.running.len() - 1) } else { String::new() };
-        let left = r.remaining.map(|l| format!(" · 残り{}", crate::cli::human(Some(l)))).unwrap_or_default();
+        let left = r.remaining.map(|l| format!(" · 残り{}", kawaribanko_client::human(Some(l)))).unwrap_or_default();
         return format!("GPU {}{more}{left}{wait}", label_of(r.job.label.as_deref(), &r.job.cmd));
     }
     let state = serde_json::to_value(s.gpu.state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
@@ -39,17 +39,11 @@ pub fn line_of(s: &Status) -> String {
 
 pub fn main() -> i32 {
     // Claude Code sends the session as JSON on stdin; this line does not need it.
-    let secret = crate::daemon::read_token(&crate::daemon::home()).unwrap_or_default();
-    let header = [(kawaribanko_proto::CLIENT_HEADER, secret.as_str())];
-    let path = crate::daemon::socket_path();
-    let Ok(r) = crate::http::call_unix(&path, "GET", "/status", &header, None, std::time::Duration::from_millis(800))
+    let Ok((200, body)) = kawaribanko_client::call("GET", "/status", None, std::time::Duration::from_millis(800))
     else {
         return 0;
     };
-    if r.status != 200 {
-        return 0;
-    }
-    if let Ok(s) = serde_json::from_slice::<Status>(&r.body) {
+    if let Ok(s) = serde_json::from_value::<Status>(body) {
         println!("{}", line_of(&s));
     }
     0

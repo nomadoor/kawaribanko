@@ -1,0 +1,45 @@
+# What `kwb claude hook` refuses to run outside the GPU queue: one [[rule]] per kind of work.
+# Your own rules go in ~/.config/kawaribanko/hook.toml, in the same form; they are added to
+# these (or replace them, with `replace_defaults = true` at the top of your file).
+#
+#   what      what the refusal calls it
+#   programs  program names, without folder or .exe; "python" stands for python3, python3.11, py
+#   flags     any of these arguments, exactly (before a --)
+#   contains  any argument containing any of these
+#   first     the first argument
+#   scripts   for python: the script's file name; * matches anything
+#   modules   for python: the module of -m, whole or its last part
+#   posts_to  for curl, wget, http, xh: a POST to a URL whose path ends so
+#
+# Every condition given must hold; flags and contains hold when any one of them does.
+
+[[rule]]
+what = "Blenderのレンダリング"
+programs = ["blender"]
+flags = ["-b", "--background", "-f", "--render-frame", "-a", "--render-anim"]
+
+[[rule]]
+what = "学習"
+programs = ["torchrun", "ns-train", "deepspeed"]
+
+[[rule]]
+what = "学習"
+programs = ["accelerate"]
+first = "launch"
+
+[[rule]]
+what = "学習"
+programs = ["python"]
+scripts = ["train*.py"]
+modules = ["torch.distributed.run", "torch.distributed.launch", "accelerate.commands.launch", "train*"]
+
+[[rule]]
+what = "GPUを使う動画の書き出し"
+programs = ["ffmpeg"]
+flags = ["cuda"]
+contains = ["nvenc", "cuvid"]
+
+[[rule]]
+what = "ComfyUIへの生成"
+programs = ["curl", "wget", "http", "xh"]
+posts_to = ["/prompt", "/api/prompt"]

@@ -1,11 +1,11 @@
 //! One ComfyUI generation as one job: `kwb comfy WORKFLOW --port N` queues
-//! `kwb __comfy WORKFLOW --host H --port N`, which runs here in its turn.
+//! `kwb-comfy __run WORKFLOW --host H --port N`, which runs here in its turn.
 //!
 //! ComfyUI is a server that is always up, so the GPU work is not a process kwb could start and
 //! wait for. Here the job is: send the workflow and wait until this prompt (and only this one)
 //! has finished. The models stay loaded, so the next generation on the same ComfyUI starts at
-//! once. The ComfyUI is a holder (see `daemon::Core::holders`): before any other job starts,
-//! `kwb __comfy-free` unloads them with `/free`.
+//! once. The ComfyUI is a holder (`kwb holder`): before any other job starts,
+//! `kwb-comfy __free` unloads them with `/free`.
 //!
 //! - The port and a mark are written to the log before sending. When the answer to the send is
 //!   lost, the prompt is looked for by its mark, never sent again: a second send would run the
@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
-use crate::http;
+use kawaribanko_client as client;
 
 static STOP: AtomicI32 = AtomicI32::new(0);
 
@@ -53,7 +53,7 @@ impl Comfy {
 
     fn call(&self, method: &str, path: &str, body: Option<&Value>, timeout: Duration) -> Result<Value, Fail> {
         let data = body.map(|b| b.to_string().into_bytes());
-        let r = http::call_tcp(&self.host, self.port, method, path, data.as_deref(), timeout).map_err(|e| {
+        let r = client::call_tcp(&self.host, self.port, method, path, data.as_deref(), timeout).map_err(|e| {
             use std::io::ErrorKind::*;
             match e.kind() {
                 ConnectionRefused | NotFound | AddrNotAvailable | HostUnreachable | NetworkUnreachable => {
@@ -167,7 +167,7 @@ pub fn finished(history: &Value, id: &str) -> Option<(bool, Vec<String>, Vec<Str
 }
 
 fn usage() -> i32 {
-    eprintln!("usage: kwb __comfy WORKFLOW --host HOST --port PORT");
+    eprintln!("usage: kwb-comfy __run WORKFLOW --host HOST --port PORT");
     2
 }
 
@@ -206,7 +206,7 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
                 return 1;
             }
         };
-    let mark = format!("kawaribanko-{}", crate::store::random_hex(8));
+    let mark = format!("kawaribanko-{}", random_hex(8));
     println!("kawaribanko: {}:{} に投げる（印 {mark}）", comfy.host, comfy.port);
     // Listen before sending, so the first steps are not missed.
     let last_step = follow_progress(&comfy, &mark, &prompt);
@@ -377,7 +377,7 @@ fn stop(comfy: &Comfy, id: &str) {
     eprintln!("kawaribanko: 30秒たっても {id} がキューに残っている");
 }
 
-/// `kwb __comfy-free --host H --port N`: the release command of a ComfyUI holder.
+/// `kwb-comfy __free --host H --port N`: the release command of a ComfyUI holder.
 pub fn free_main(args: &[std::ffi::OsString]) -> i32 {
     let args: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
     let (mut host, mut port) = ("127.0.0.1".to_string(), None);
@@ -390,11 +390,23 @@ pub fn free_main(args: &[std::ffi::OsString]) -> i32 {
         }
     }
     let Some(port) = port else {
-        eprintln!("usage: kwb __comfy-free --host HOST --port PORT");
+        eprintln!("usage: kwb-comfy __free --host HOST --port PORT");
         return 2;
     };
     free_if_alone(&Comfy { host, port });
     0
+}
+
+/// The whole card's VRAM in use (MiB), as the daemon last read it.
+fn vram_used() -> Option<i64> {
+    let (code, v) = client::call("GET", "/status", None, Duration::from_secs(3)).ok()?;
+    (code == 200).then(|| v.pointer("/gpu/mem_used").and_then(Value::as_i64)).flatten()
+}
+
+fn random_hex(bytes: usize) -> String {
+    let mut buf = vec![0u8; bytes];
+    getrandom::fill(&mut buf).expect("the system gives no random bytes");
+    buf.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// Unloads the models when nothing else runs or waits on this port, and waits a little for the
@@ -408,7 +420,7 @@ fn free_if_alone(comfy: &Comfy) {
         }
         None => return,
     }
-    let before = crate::gpu::read_sample().and_then(|s| s.mem_used);
+    let before = vram_used();
     if comfy.post("/free", &json!({ "unload_models": true, "free_memory": true })).is_err() {
         eprintln!("kawaribanko: /free が通らなかった");
         return;
@@ -424,7 +436,7 @@ fn free_if_alone(comfy: &Comfy) {
             println!("kawaribanko: /free のあとにほかの生成が来た。モデルはその生成が終わってから下ろされる");
             return;
         }
-        let Some(now) = crate::gpu::read_sample().and_then(|s| s.mem_used) else { continue };
+        let Some(now) = vram_used() else { continue };
         // Done once it stops falling, whether it fell or not: a ComfyUI with nothing loaded has
         // nothing to wait for.
         if now + 64 < last {

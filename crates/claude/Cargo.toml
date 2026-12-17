@@ -1,0 +1,12 @@
+[package]
+name = "kwb-claude"
+description = "kawaribanko for Claude Code: a hook that sends GPU work through the queue, and a status line (`kwb claude`)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+kawaribanko-client = { path = "../client" }
+serde.workspace = true
+serde_json.workspace = true
+toml = { version = "0.8", default-features = false, features = ["parse"] }

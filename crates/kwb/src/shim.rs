@@ -114,7 +114,16 @@ impl Ready {
         let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
         let now = std::time::Instant::now();
         let check = std::env::var(READY_ENV).unwrap_or_default();
-        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None, unwritten: false, unstarted: false })
+        Some(Ready {
+            file,
+            check,
+            since: now,
+            next: now,
+            running: None,
+            gave_up: None,
+            unwritten: false,
+            unstarted: false,
+        })
     }
 
     /// True once the daemon can hear it; a file that cannot be written leaves the checks going.

@@ -1,0 +1,11 @@
+[package]
+name = "kawaribanko-client"
+description = "How a program talks to the kawaribanko daemon (used by kwb and its integrations)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+kawaribanko-proto = { path = "../proto" }
+serde_json.workspace = true
+libc = "0.2"

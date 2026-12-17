@@ -7,6 +7,7 @@ license = "MIT"
 
 [dependencies]
 kawaribanko-proto = { path = "../proto" }
+kawaribanko-client = { path = "../client" }
 serde.workspace = true
 serde_json.workspace = true
 clap = { version = "4", features = ["derive"] }

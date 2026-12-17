@@ -1,7 +1,7 @@
 //! Command line: `kwb`.
 //!
 //!   kwb run [--label L] [--key K] [--eta 40m] [--light] [--after ID] [--detach] -- CMD...
-//!   kwb comfy WORKFLOW.json --port N   (one ComfyUI generation as one job)
+//!   kwb NAME ...                       (runs kwb-NAME, an integration such as kwb-comfy)
 //!   kwb status [--json]      kwb wait ID      kwb logs ID [-f]     kwb show ID     kwb users
 //!   kwb hold | release       kwb move ID (--top | --last | --before ID)    kwb auto
 //!   kwb cancel ID [--force]  kwb daemon
@@ -14,6 +14,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
+
+use std::ffi::OsString;
 
 use clap::{ArgGroup, Parser, Subcommand};
 use kawaribanko_proto::{state_words, Estimate, GpuUser, JobDetail, JobView, Status, ACTIVE, CLIENT_HEADER};
@@ -83,37 +85,6 @@ enum Cmd {
         /// 走らせるコマンド（-- のあとに書く）
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
-    },
-    /// ComfyUIの生成を一本、順番を待ってから投げ、終わるまでを一つの作業にする
-    Comfy {
-        /// ComfyUIの「Export (API)」で保存したワークフロー
-        workflow: String,
-        /// ComfyUIのポート
-        #[arg(long)]
-        port: u16,
-        #[arg(long, default_value = "127.0.0.1")]
-        host: String,
-        /// 何の作業か（既定は ComfyUI とワークフローの名前）
-        #[arg(long)]
-        label: Option<String>,
-        /// 見込みに使う作業の種類（既定は comfy:ワークフローの名前）
-        #[arg(long)]
-        key: Option<String>,
-        #[arg(long, value_parser = parse_duration)]
-        eta: Option<f64>,
-        #[arg(long)]
-        after: Option<i64>,
-        #[arg(long)]
-        detach: bool,
-        #[arg(long)]
-        quiet: bool,
-        #[arg(long, value_parser = parse_duration)]
-        wait_limit: Option<f64>,
-        #[arg(long)]
-        submit_id: Option<String>,
-        /// kwb serve で起こしたComfyUIなら、その名前。そのサーバーは下ろさずに使い、居座りの登録もしない
-        #[arg(long)]
-        uses: Option<String>,
     },
     /// サーバーを順番が来てから起こし、準備ができたら順番を返して居座りにする。
     /// ほかの作業の前には止めて下ろす（--uses NAME の作業の前は下ろさない）
@@ -217,6 +188,9 @@ enum Cmd {
     /// Windowsの窓のための行の出入り口（窓が起こす）
     #[command(hide = true)]
     Feed,
+    /// kwb NAME ... runs the integration kwb-NAME (kwb-comfy, kwb-claude), as git does
+    #[command(external_subcommand)]
+    External(Vec<OsString>),
 }
 
 /// This kwb, by its path: what holders' release commands call back.
@@ -235,21 +209,6 @@ fn fail(msg: impl std::fmt::Display) -> ! {
 /// Talking to the daemon failed before it answered.
 #[derive(Debug)]
 struct Unreachable(std::io::Error);
-
-/// A POST whose failure the caller can live with: whether the daemon took it.
-fn try_post(path: &str, body: &Value) -> bool {
-    let secret = daemon::read_token(&daemon::home()).unwrap_or_default();
-    let data = body.to_string().into_bytes();
-    http::call_unix(
-        &daemon::socket_path(),
-        "POST",
-        path,
-        &[("Content-Type", "application/json"), (CLIENT_HEADER, &secret)],
-        Some(&data),
-        Duration::from_secs(5),
-    )
-    .is_ok_and(|r| r.status == 200)
-}
 
 fn call_raw(method: &str, path: &str, body: Option<&Value>, timeout: f64) -> Result<Value, Unreachable> {
     let secret = daemon::read_token(&daemon::home()).unwrap_or_default();
@@ -396,17 +355,7 @@ pub fn parse_duration(text: &str) -> Result<f64, String> {
     Ok(total as f64)
 }
 
-pub fn human(seconds: Option<f64>) -> String {
-    let Some(s) = seconds.filter(|s| s.is_finite()) else { return "不明".into() };
-    let s = s.max(0.0) as i64;
-    if s < 60 {
-        format!("{s}秒")
-    } else if s < 3600 {
-        format!("{}分", s / 60)
-    } else {
-        format!("{}時間{}分", s / 3600, s % 3600 / 60)
-    }
-}
+pub use kawaribanko_client::human;
 
 /// "10:11" for a moment in epoch seconds, local time.
 fn hhmm(at: f64) -> String {
@@ -1157,11 +1106,32 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
     }
 }
 
+/// `kwb NAME ARGS...` with no such command: the program `kwb-NAME`, from beside this kwb or
+/// from PATH, takes over this process. It gets `KWB` (this kwb), so it calls back the same one.
+fn external(words: Vec<OsString>) -> i32 {
+    use std::os::unix::process::CommandExt;
+    let Some((name, rest)) = words.split_first() else { return 2 };
+    let program = format!("kwb-{}", name.to_string_lossy());
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&program)));
+    let path = beside.filter(|p| p.is_file()).unwrap_or_else(|| std::path::PathBuf::from(&program));
+    let e = std::process::Command::new(&path).args(rest).env("KWB", me()).exec();
+    if e.kind() == std::io::ErrorKind::NotFound {
+        eprintln!(
+            "kawaribanko: {} というコマンドはない（{program} も見つからない）。kwb --help で一覧が出る",
+            name.to_string_lossy()
+        );
+    } else {
+        eprintln!("kawaribanko: {program} を起こせない: {e}");
+    }
+    2
+}
+
 pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
     // Arguments that are not UTF-8 are refused by clap with a message, not a panic.
     let cli = Cli::parse_from(args);
     match cli.command {
         Cmd::Daemon => daemon::serve(),
+        Cmd::External(words) => external(words),
         Cmd::Run { label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, cmd } => {
             cmd_run(label, key, eta, light, after, detach, quiet, wait_limit, submit_id, uses, None, cmd)
         }
@@ -1172,51 +1142,6 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
             let ready = ready.filter(|r| !r.trim().is_empty());
             let serve = Some((name, ready));
             cmd_run(label, key, None, false, after, detach, false, wait_limit, submit_id, None, serve, cmd)
-        }
-        Cmd::Comfy { workflow, port, host, label, key, eta, after, detach, quiet, wait_limit, submit_id, uses } => {
-            let path = std::fs::canonicalize(&workflow)
-                .unwrap_or_else(|e| fail(format!("kawaribanko: {workflow} を読めない: {e}")));
-            let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-            let me = me();
-            // This ComfyUI keeps its models after the job; other jobs have it let them go first.
-            // One name for one server: localhost and 127.0.0.1 reach the same ComfyUI.
-            let place = if matches!(host.as_str(), "localhost" | "::1" | "[::1]") { "127.0.0.1" } else { &host };
-            let holder = format!("ComfyUI {place}:{port}");
-            ensure_daemon();
-            let release = json!([&me, "__comfy-free", "--host", &host, "--port", port.to_string()]);
-            // A ComfyUI of kwb serve is a holder already, let go by stopping it.
-            let holder = match uses.filter(|u| !u.is_empty()) {
-                Some(name) => {
-                    // When that name is a server of kwb serve (even one not up yet), this address
-                    // is that server now: an old registration of it goes. A name not known leaves it.
-                    let served = call::<Vec<String>>("GET", "/servers", None).is_ok_and(|n| n.contains(&name));
-                    if served {
-                        try_post("/holders", &json!({"name": holder, "release": null}));
-                    }
-                    name
-                }
-                None if try_post("/holders", &json!({"name": holder, "release": release})) => holder,
-                None => {
-                    // An old daemon, or the name taken by a server of kwb serve: the generation
-                    // still goes, its models stay loaded.
-                    eprintln!(
-                        "kawaribanko: このComfyUIを居座りとして登録できなかった（窓口が古いか、同じ名前の kwb serve がある）"
-                    );
-                    holder
-                }
-            };
-            let cmd = vec![
-                me,
-                "__comfy".into(),
-                path.to_string_lossy().into_owned(),
-                "--host".into(),
-                host,
-                "--port".into(),
-                port.to_string(),
-            ];
-            let label = label.or_else(|| Some(format!("ComfyUI {stem}")));
-            let key = key.or_else(|| Some(format!("comfy:{stem}")));
-            cmd_run(label, key, eta, false, after, detach, quiet, wait_limit, submit_id, Some(holder), None, cmd)
         }
         other => {
             if !matches!(other, Cmd::Wait { .. } | Cmd::Logs { .. } | Cmd::Feed) {
@@ -1272,7 +1197,7 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                 }
                 Cmd::Cancel { id, force } => cmd_cancel(id, force),
                 Cmd::Feed => crate::feed::run(),
-                Cmd::Daemon | Cmd::Run { .. } | Cmd::Comfy { .. } | Cmd::Serve { .. } => unreachable!(),
+                Cmd::Daemon | Cmd::Run { .. } | Cmd::Serve { .. } | Cmd::External(_) => unreachable!(),
             }
         }
     }

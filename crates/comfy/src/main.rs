@@ -1,0 +1,140 @@
+//! `kwb-comfy`: kawaribanko for ComfyUI. `kwb comfy ...` runs this program.
+//!
+//! It talks to the daemon only through kwb's public doors: `kwb run` queues the generation,
+//! the daemon's `/holders` keeps the ComfyUI as a holder, and the progress lines in the job's
+//! log give the time left. Everything about ComfyUI lives here, none of it in kwb.
+
+mod comfy;
+mod ws;
+
+use std::os::unix::process::CommandExt;
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use clap::Parser;
+use kawaribanko_client as client;
+use serde_json::{json, Value};
+
+/// ComfyUIの生成を一本、順番を待ってから投げ、終わるまでを一つの作業にする
+#[derive(Parser)]
+#[command(name = "kwb comfy", version)]
+struct Args {
+    /// ComfyUIの「Export (API)」で保存したワークフロー
+    workflow: String,
+    /// ComfyUIのポート
+    #[arg(long)]
+    port: u16,
+    #[arg(long, default_value = "127.0.0.1")]
+    host: String,
+    /// 何の作業か（既定は ComfyUI とワークフローの名前）
+    #[arg(long)]
+    label: Option<String>,
+    /// 見込みに使う作業の種類（既定は comfy:ワークフローの名前）
+    #[arg(long)]
+    key: Option<String>,
+    /// kwb run --eta と同じ
+    #[arg(long)]
+    eta: Option<String>,
+    #[arg(long)]
+    after: Option<i64>,
+    #[arg(long)]
+    detach: bool,
+    #[arg(long)]
+    quiet: bool,
+    #[arg(long)]
+    wait_limit: Option<String>,
+    #[arg(long)]
+    submit_id: Option<String>,
+    /// kwb serve で起こしたComfyUIなら、その名前。そのサーバーは下ろさずに使い、居座りの登録もしない
+    #[arg(long)]
+    uses: Option<String>,
+}
+
+fn main() {
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    let code = match args.get(1).and_then(|a| a.to_str()) {
+        Some("__run") => comfy::main(&args[2..]),
+        Some("__free") => comfy::free_main(&args[2..]),
+        _ => queue(Args::parse()),
+    };
+    std::process::exit(code);
+}
+
+/// This program, by its path: what the job and the holder's release command call back.
+fn me() -> String {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.to_str().map(|s| s.trim_end_matches(" (deleted)").to_string()))
+        .unwrap_or_else(|| "kwb-comfy".into())
+}
+
+fn post(path: &str, body: &Value) -> bool {
+    client::call("POST", path, Some(body), Duration::from_secs(10)).is_ok_and(|(code, _)| code == 200)
+}
+
+/// Registers the ComfyUI as a holder, then hands the generation to `kwb run`.
+fn queue(a: Args) -> i32 {
+    let path = match std::fs::canonicalize(&a.workflow) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("kawaribanko: {} を読めない: {e}", a.workflow);
+            return 1;
+        }
+    };
+    let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let me = me();
+    let kwb = client::kwb();
+    // The daemon starts on the first kwb command; holders are registered with it up.
+    let _ = Command::new(&kwb).args(["status", "--json"]).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    // This ComfyUI keeps its models after the job; other jobs have it let them go first.
+    // One name for one server: localhost and 127.0.0.1 reach the same ComfyUI.
+    let place = if matches!(a.host.as_str(), "localhost" | "::1" | "[::1]") { "127.0.0.1" } else { &a.host };
+    let holder = format!("ComfyUI {place}:{}", a.port);
+    let release = json!([&me, "__free", "--host", &a.host, "--port", a.port.to_string()]);
+    // A ComfyUI of kwb serve is a holder already, let go by stopping it.
+    let holder = match a.uses.filter(|u| !u.is_empty()) {
+        Some(name) => {
+            // When that name is a server of kwb serve (even one not up yet), this address
+            // is that server now: an old registration of it goes. A name not known leaves it.
+            let served = client::call("GET", "/servers", None, Duration::from_secs(10))
+                .is_ok_and(|(code, v)| code == 200 && v.as_array().is_some_and(|n| n.contains(&json!(name))));
+            if served {
+                post("/holders", &json!({"name": holder, "release": null}));
+            }
+            name
+        }
+        None if post("/holders", &json!({"name": holder, "release": release})) => holder,
+        None => {
+            // An old daemon, or the name taken by a server of kwb serve: the generation
+            // still goes, its models stay loaded.
+            eprintln!(
+                "kawaribanko: このComfyUIを居座りとして登録できなかった（窓口が古いか、同じ名前の kwb serve がある）"
+            );
+            holder
+        }
+    };
+    let label = a.label.unwrap_or_else(|| format!("ComfyUI {stem}"));
+    let key = a.key.unwrap_or_else(|| format!("comfy:{stem}"));
+    let mut run = Command::new(&kwb);
+    run.args(["run", "--label", &label, "--key", &key, "--uses", &holder]);
+    for (flag, value) in [
+        ("--eta", a.eta),
+        ("--after", a.after.map(|n| n.to_string())),
+        ("--wait-limit", a.wait_limit),
+        ("--submit-id", a.submit_id),
+    ] {
+        if let Some(v) = value {
+            run.args([flag, &v]);
+        }
+    }
+    if a.detach {
+        run.arg("--detach");
+    }
+    if a.quiet {
+        run.arg("--quiet");
+    }
+    run.args(["--", &me, "__run"]).arg(&path).args(["--host", &a.host, "--port", &a.port.to_string()]);
+    let e = run.exec();
+    eprintln!("kawaribanko: {} を起こせない: {e}", kwb.display());
+    1
+}

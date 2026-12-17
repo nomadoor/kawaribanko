@@ -1424,14 +1424,19 @@ def windows_processes(marker, name="PING.EXE"):
 
 
 class HookTest(unittest.TestCase):
-    """`kwb hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
+    """`kwb claude hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
     tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
 
     def setUp(self):
         DaemonTest.setUp(self)
 
-    def hook(self, command, tool="Bash"):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+    def hook(self, command, tool="Bash", rules=None):
+        env = self.d.env()
+        if rules is not None:
+            path = Path(self.d.home) / "hook.toml"
+            path.write_text(rules)
+            env["KAWARIBANKO_HOOK_RULES"] = str(path)
+        out = subprocess.run([KWB, "claude", "hook"], env=env, capture_output=True, text=True, timeout=10,
                              input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}))
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout.strip() else None
@@ -1448,7 +1453,7 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.hook("blender -b a.blend -f 1", tool="Write"))
 
     def test_input_it_cannot_read_passes(self):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+        out = subprocess.run([KWB, "claude", "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
                              input="not json")
         self.assertEqual((out.returncode, out.stdout), (0, ""))
 
@@ -1456,6 +1461,42 @@ class HookTest(unittest.TestCase):
         self.d.kill()
         self.d.proc.wait()
         self.assertIsNone(self.hook("python train.py"))
+
+    def test_the_owners_rules_add_to_the_ones_that_come_with_it(self):
+        mine = '[[rule]]\nwhat = "upscale"\nprograms = ["realesrgan"]\nflags = ["-i"]\n'
+        self.assertIn("upscale", self.hook("realesrgan -i a.png -o b.png", rules=mine)["permissionDecisionReason"])
+        self.assertIsNone(self.hook("realesrgan --list", rules=mine))
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules=mine))
+        only = "replace_defaults = true\n" + mine
+        self.assertIsNone(self.hook("blender -b a.blend -f 1", rules=only))
+
+    def test_a_broken_rules_file_keeps_the_ones_that_come_with_it_and_says_so(self):
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules="[[rule]\nnonsense"))
+        env = self.d.env()
+        env["KAWARIBANKO_HOOK_RULES"] = str(Path(self.d.home) / "hook.toml")
+        out = subprocess.run([KWB, "claude", "rules"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("hook.toml", out.stdout)
+        self.assertIn("blender", out.stdout)
+
+
+class IntegrationTest(unittest.TestCase):
+    """`kwb NAME` runs the program kwb-NAME, as git does."""
+
+    def test_an_unknown_name_is_said_with_the_program_looked_for(self):
+        out = subprocess.run([KWB, "nosuch", "x"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("kwb-nosuch", out.stderr)
+
+    def test_the_integration_is_told_which_kwb_called_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "kwb-echo"
+            tool.write_text('#!/bin/sh\necho "$KWB" "$@"\n')
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            out = subprocess.run([KWB, "echo", "a", "b"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [str(Path(KWB).resolve()), "a", "b"])
 
 
 @unittest.skipUnless(shutil.which("kwb-winrun.exe") and os.path.exists("/mnt/c/Windows/System32/cmd.exe"),
