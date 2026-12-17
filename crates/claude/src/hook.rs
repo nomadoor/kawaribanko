@@ -43,11 +43,14 @@ fn window_open() -> bool {
 }
 
 fn reason(what: &str) -> String {
+    // Inside WSL, Windows programs (blender.exe) take Windows paths.
+    let wsl = std::path::Path::new("/dev/dxg").exists() || std::env::var_os("WSL_DISTRO_NAME").is_some();
+    let paths =
+        if wsl { "Windowsのプログラムに渡すパスは `wslpath -w` で直してください。" } else { "" };
     format!(
         "{what} はGPUを使う作業です。GPUは順番待ちの窓口を通して使ってください: \
          `kwb run --label '何の作業か' -- <いまのコマンド>`（ComfyUIへの生成は `kwb comfy WORKFLOW.json --port N`）。\
-         Windowsのプログラムに渡すパスは `wslpath -w` で直してください。\
-         順番を待たずに走らせたいときは、持ち主に聞いてください"
+         {paths}順番を待たずに走らせたいときは、持ち主に聞いてください"
     )
 }
 

@@ -23,7 +23,8 @@
 //!
 //! Inside WSL, `nvidia-smi` gives device totals but no process list; processes holding `/dev/dxg`
 //! are connected to the GPU (a hint, not proof of use), and Windows processes come from the
-//! Windows `nvidia-smi.exe`.
+//! Windows `nvidia-smi.exe`. On plain Linux, `nvidia-smi` lists the processes with a CUDA
+//! context itself.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -265,6 +266,17 @@ impl OutsideDetector {
 pub fn gpu_users(own: &HashSet<i32>) -> Vec<GpuUser> {
     let me = std::process::id() as i32;
     let mut users = Vec::new();
+    if !Path::new("/dev/dxg").exists() {
+        // Plain Linux: the processes with a CUDA context, as nvidia-smi lists them. Not every
+        // process with /dev/nvidia* open: the desktop's own drawing has them open all day.
+        let out = output_within(&smi(), COMPUTE_APPS, Duration::from_secs(10)).unwrap_or_default();
+        for (pid, name) in compute_apps(&out, &[]) {
+            if pid != i64::from(me) && !i32::try_from(pid).is_ok_and(|p| own.contains(&p)) {
+                users.push(GpuUser { place: "linux".into(), pid, name });
+            }
+        }
+        return users;
+    }
     for pid in crate::procs::all_pids() {
         if own.contains(&pid) || pid == me {
             continue;
@@ -279,30 +291,46 @@ pub fn gpu_users(own: &HashSet<i32>) -> Vec<GpuUser> {
         }
     }
     if Path::new(WINDOWS_SMI).exists() {
-        let out = output_within(
-            WINDOWS_SMI,
-            &["--query-compute-apps=pid,process_name", "--format=csv,noheader"],
-            Duration::from_secs(10),
-        )
-        .unwrap_or_default();
-        for line in out.lines() {
-            let (pid, name) = line.split_once(',').unwrap_or((line, ""));
-            let name = name.trim();
-            let lower = name.to_lowercase();
-            let Ok(pid) = pid.trim().parse::<i64>() else { continue };
-            if !name.is_empty() && !WINDOWS_NOISE.iter().any(|n| lower.contains(n)) {
-                let short = name.rsplit('\\').next().unwrap_or(name).to_string();
-                users.push(GpuUser { place: "windows".into(), pid, name: short });
-            }
+        let out = output_within(WINDOWS_SMI, COMPUTE_APPS, Duration::from_secs(10)).unwrap_or_default();
+        for (pid, name) in compute_apps(&out, &WINDOWS_NOISE) {
+            users.push(GpuUser { place: "windows".into(), pid, name });
         }
     }
     users
+}
+
+const COMPUTE_APPS: &[&str] = &["--query-compute-apps=pid,process_name", "--format=csv,noheader"];
+
+/// `pid, name` lines of nvidia-smi's compute apps: the pid and the program's short name, without
+/// the ones whose name holds any of `noise`.
+fn compute_apps(out: &str, noise: &[&str]) -> Vec<(i64, String)> {
+    let mut apps = Vec::new();
+    for line in out.lines() {
+        let (pid, name) = line.split_once(',').unwrap_or((line, ""));
+        let name = name.trim();
+        let lower = name.to_lowercase();
+        let Ok(pid) = pid.trim().parse::<i64>() else { continue };
+        if !name.is_empty() && !noise.iter().any(|n| lower.contains(n)) {
+            apps.push((pid, name.rsplit(['\\', '/']).next().unwrap_or(name).to_string()));
+        }
+    }
+    apps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use GpuState::*;
+
+    #[test]
+    fn compute_apps_are_read_with_their_short_names() {
+        let out = "1234, /usr/bin/python3\n88, C:\\Windows\\explorer.exe\n[N/A], x\n99, C:\\Tools\\blender.exe\n";
+        assert_eq!(compute_apps(out, &[]).len(), 3);
+        assert_eq!(
+            compute_apps(out, &WINDOWS_NOISE),
+            vec![(1234, "python3".to_string()), (99, "blender.exe".to_string())]
+        );
+    }
 
     struct Feeder(OutsideDetector);
 
