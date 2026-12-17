@@ -16,6 +16,8 @@ mod news;
 mod ontop;
 mod pop;
 mod record;
+#[cfg(windows)]
+mod revive;
 mod snap;
 
 use std::io::{BufRead, BufReader, Write};
@@ -694,6 +696,13 @@ fn ready(window: WebviewWindow) {
     pop::ready(&window);
 }
 
+/// The taskbar's side the page keeps clear, and whether the card floats (its close button
+/// shows): for a page loaded again, which missed the events that set them.
+#[tauri::command]
+fn shape() -> serde_json::Value {
+    json!({ "pad": pop::padding().map(|p| p.0), "float": pop::floating() })
+}
+
 /// The edges of the screen the window is stuck to, so the page squares its corners there.
 #[tauri::command]
 fn stuck() -> snap::Stuck {
@@ -740,6 +749,7 @@ fn main() {
             fit,
             autostart,
             stuck,
+            shape,
             placement,
             set_placement,
             ready,
@@ -780,6 +790,8 @@ fn main() {
             if let Some(w) = app.get_webview_window("main") {
                 snap::magnet(&w);
                 ontop::keep(&w);
+                #[cfg(windows)]
+                revive::watch(&w);
             }
             // Out of the tray, it starts hidden and comes out on a click, or where it was left
             // floating; on the desktop it starts where it was left.
@@ -863,11 +875,11 @@ mod tests {
             ("idle", icon_of(Mood::Idle, None)),
         ];
         for (name, img) in all {
-            let mut out = format!("P6 32 32 255\n").into_bytes();
+            let mut out = b"P6 32 32 255\n".to_vec();
             for p in img.rgba().chunks(4) {
                 let a = p[3] as u32;
-                for c in 0..3 {
-                    out.push(((p[c] as u32 * a + 0x1c * (255 - a)) / 255) as u8);
+                for &c in &p[..3] {
+                    out.push(((c as u32 * a + 0x1c * (255 - a)) / 255) as u8);
                 }
             }
             std::fs::write(format!("{dir}/{name}.ppm"), out).unwrap();
