@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 use std::ffi::OsString;
 
 use clap::{ArgGroup, Parser, Subcommand};
+use kawaribanko_client::t;
 use kawaribanko_proto::{state_words, Estimate, GpuUser, JobDetail, JobView, Status, ACTIVE, CLIENT_HEADER};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -28,7 +29,7 @@ use crate::http;
 const DAEMON_LOG_MAX: u64 = 10 << 20; // bytes of daemon.log before it is rotated
 const STILL_RUNNING: i32 = 75; // EX_TEMPFAIL: stopped watching; the job goes on
 
-const EPILOG: &str = "\
+const EPILOG_JA: &str = "\
 AIのエージェントが使うとき
   kwb run --label 何の作業か --key 作業の種類 [--eta 40m] -- コマンド
     --key を付けると、同じ種類の実績から見込みが出て、短い作業が先に回る
@@ -40,8 +41,20 @@ AIのエージェントが使うとき
   ずっと動くプロセス（ランナー、見張り）は、作業の中で初めて起こさない。
     コマンドが終わっても、それが残るあいだ順番を持つ（GPUもCPUも10分静かなら、置いて返す）";
 
+const EPILOG_EN: &str = "\
+For AI agents
+  kwb run --label 'what it is' --key kind-of-job [--eta 40m] -- COMMAND
+    With --key, past runs of the same kind give an estimate, and short jobs go first
+  Called from outside a terminal, it returns after 8 minutes and leaves the job running (exit 75).
+    Then: kwb wait ID, and kwb logs ID -f for the log. If you know it is long, use --detach
+  Stopped while waiting, the job is cancelled; stopped once it runs, only the watching stops
+  To start a server: kwb serve NAME --ready CHECK-COMMAND -- START-COMMAND
+    (a server detached inside a job with setsid nohup ... & keeps that job's turn forever)
+  Do not start long-lived processes (runners, watchers) for the first time inside a job.
+    The job keeps its turn while they live on after its command (let go after 10 quiet minutes)";
+
 #[derive(Parser)]
-#[command(name = "kwb", about = "GPUを使う作業を、かわりばんこに走らせる", after_help = EPILOG, version)]
+#[command(name = "kwb", about = "Run GPU jobs one at a time, in turns", version)]
 struct Cli {
     #[command(subcommand)]
     command: Cmd,
@@ -49,121 +62,120 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
-    /// 順番を待ってからコマンドを走らせる
-    #[command(after_help = EPILOG)]
+    /// Wait for the turn, then run the command
     Run {
-        /// 何の作業か（表示用）
+        /// What the job is (shown)
         #[arg(long)]
         label: Option<String>,
-        /// 見込みに使う作業の種類。中身の近い作業に同じ値を付ける
+        /// The kind of job, for the estimate. Give similar jobs the same key
         #[arg(long)]
         key: Option<String>,
-        /// この回の見込み（90s, 40m, 2h）。実績より優先し、過去の申告のずれで補正する
+        /// This run's estimate (90s, 40m, 2h). Goes before past runs, corrected by how far past ones were off
         #[arg(long, value_parser = parse_duration)]
         eta: Option<f64>,
-        /// 軽い作業。軽い作業どうしなら並べて走る
+        /// A light job. Light jobs may run side by side
         #[arg(long)]
         light: bool,
-        /// この番号の作業が成功してから始める
+        /// Start after the job with this ID succeeds
         #[arg(long)]
         after: Option<i64>,
-        /// 並べたらすぐ戻る（番号を出す）
+        /// Return once queued (prints the ID)
         #[arg(long)]
         detach: bool,
-        /// 作業の出力を流さない。終わりにログの場所を出す
+        /// Do not stream the job's output. Print where the log is at the end
         #[arg(long)]
         quiet: bool,
-        /// これだけ見たら、作業を残して戻る（終了コード75）。端末でなければ既定8m、0で無制限
+        /// Return after watching this long, leaving the job (exit 75). Default 8m outside a terminal, 0 for no limit
         #[arg(long, value_parser = parse_duration)]
         wait_limit: Option<f64>,
-        /// 送り直しても二重に並ばないための印。同じ印なら同じ作業になる
+        /// A mark so a resend does not queue twice. The same mark is the same job
         #[arg(long)]
         submit_id: Option<String>,
-        /// この作業が使う居座り（kwb holder の名前）。始める前にほかの居座りは下ろすが、これは下ろさない
+        /// The holder this job uses (a kwb holder name). Other holders are let go before it starts; this one is not
         #[arg(long)]
         uses: Option<String>,
-        /// 走らせるコマンド（-- のあとに書く）
+        /// The command to run (after --)
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
-    /// サーバーを順番が来てから起こし、準備ができたら順番を返して居座りにする。
-    /// ほかの作業の前には止めて下ろす（--uses NAME の作業の前は下ろさない）
+    /// Start a server in its turn, give the turn back once it is ready, and keep it as a holder.
+    /// It is stopped before other jobs (not before jobs with --uses NAME)
     Serve {
-        /// 居座りの名前（kwb run --uses に書く名前）
+        /// The holder's name (what kwb run --uses takes)
         name: String,
-        /// 準備ができたら成功するシェルのコマンド（curl -sf http://127.0.0.1:8088/health など）。
-        /// なければ起こしてすぐ順番を返す
+        /// A shell command that succeeds once the server is ready (curl -sf http://127.0.0.1:8088/health).
+        /// Without it the turn is given back right after the start
         #[arg(long)]
         ready: Option<String>,
-        /// 何のサーバーか（表示用。既定は名前）
+        /// What the server is (shown; the name by default)
         #[arg(long)]
         label: Option<String>,
         #[arg(long)]
         after: Option<i64>,
-        /// 並べたらすぐ戻る（番号を出す）
+        /// Return once queued (prints the ID)
         #[arg(long)]
         detach: bool,
-        /// これだけ見たら戻る（終了コード75）。端末でなければ既定8m、0で無制限
+        /// Return after watching this long (exit 75). Default 8m outside a terminal, 0 for no limit
         #[arg(long, value_parser = parse_duration)]
         wait_limit: Option<f64>,
         #[arg(long)]
         submit_id: Option<String>,
-        /// 起こすコマンド（-- のあとに書く）
+        /// The command that starts it (after --)
         #[arg(trailing_var_arg = true)]
         cmd: Vec<String>,
     },
-    /// いまの様子
+    /// What runs, what waits, and when the GPU frees up
     Status {
         #[arg(long)]
         json: bool,
     },
-    /// 作業が終わるまで待ち、その終了コードで戻る
+    /// Wait until the job ends and exit with its exit code
     Wait {
         id: i64,
-        /// これだけ待ったら戻る（終了コード75）。端末でなければ既定8m、0で無制限
+        /// Return after waiting this long (exit 75). Default 8m outside a terminal, 0 for no limit
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<f64>,
-        /// 待つあいだログを流す
+        /// Stream the log while waiting
         #[arg(long)]
         logs: bool,
     },
-    /// 作業のログ
+    /// The job's log
     Logs {
         id: i64,
-        /// 終わるまで流し続ける
+        /// Keep streaming until it ends
         #[arg(short, long)]
         follow: bool,
-        /// 最後のN行だけ
+        /// Only the last N lines
         #[arg(long, allow_negative_numbers = true)]
         tail: Option<i64>,
-        /// -f でこれだけ見たら戻る（終了コード75）。端末でなければ既定8m、0で無制限
+        /// With -f, return after watching this long (exit 75). Default 8m outside a terminal, 0 for no limit
         #[arg(long, value_parser = parse_duration)]
         timeout: Option<f64>,
     },
-    /// 作業一つの詳しい様子
+    /// One job in detail
     Show {
         id: i64,
         #[arg(long)]
         json: bool,
     },
-    /// 窓口の外でGPUにつながっているプロセス
+    /// Processes using the GPU outside the queue
     Users,
-    /// 居座り（GPUにモデルを載せたまま待つサーバーなど）。作業を始める前に、その作業が使わない居座りを下ろす。
-    /// 名前なしで一覧、名前と -- のあとのコマンドで登録、--remove で外す。kwb comfy は自分のComfyUIを登録する
+    /// Holders (servers that wait with models on the GPU). Before a job starts, the holders it does not use are let go.
+    /// No name lists them; a name and a command after -- registers one; --remove takes it off. kwb comfy registers its ComfyUI
     Holder {
         name: Option<String>,
-        /// 外す
+        /// Take it off
         #[arg(long)]
         remove: bool,
-        /// 下ろすコマンド（-- のあとに書く）
+        /// The command that lets it go (after --)
         #[arg(last = true)]
         release: Vec<String>,
     },
-    /// 一時停止（走っている作業は最後まで走る。次を始めない）
+    /// Pause (running jobs run to the end; nothing new starts)
     Hold,
-    /// 一時停止をやめる
+    /// End the pause
     Release,
-    /// 順番を入れ替える（手で決めた順になる）
+    /// Change the order (it becomes an order set by hand)
     #[command(group(ArgGroup::new("where").required(true).args(["top", "last", "before"])))]
     Move {
         id: i64,
@@ -174,23 +186,82 @@ enum Cmd {
         #[arg(long)]
         before: Option<i64>,
     },
-    /// 自動の並べ方に戻す
+    /// Back to the automatic order
     Auto,
-    /// 取り消す
+    /// Cancel a job
     Cancel {
         id: i64,
-        /// SIGTERMで止まらない作業をSIGKILLで落とす
+        /// Kill with SIGKILL a job that SIGTERM does not stop
         #[arg(long)]
         force: bool,
     },
-    /// 窓口を前で動かす
+    /// Run the queue in the foreground
     Daemon,
-    /// Windowsの窓のための行の出入り口（窓が起こす）
+    /// The line protocol for the Windows widget (the widget starts it)
     #[command(hide = true)]
     Feed,
     /// kwb NAME ... runs the integration kwb-NAME (kwb-comfy, kwb-claude), as git does
     #[command(external_subcommand)]
     External(Vec<OsString>),
+}
+
+/// The help in Japanese: (subcommand, argument, text). The English is in the doc comments.
+const HELP_JA: &[(&str, &str, &str)] = &[
+    ("", "", "GPUを使う作業を、かわりばんこに走らせる"),
+    ("run", "", "順番を待ってからコマンドを走らせる"),
+    ("run", "label", "何の作業か（表示用）"),
+    ("run", "key", "見込みに使う作業の種類。中身の近い作業に同じ値を付ける"),
+    ("run", "eta", "この回の見込み（90s, 40m, 2h）。実績より優先し、過去の申告のずれで補正する"),
+    ("run", "light", "軽い作業。軽い作業どうしなら並べて走る"),
+    ("run", "after", "この番号の作業が成功してから始める"),
+    ("run", "detach", "並べたらすぐ戻る（番号を出す）"),
+    ("run", "quiet", "作業の出力を流さない。終わりにログの場所を出す"),
+    ("run", "wait_limit", "これだけ見たら、作業を残して戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
+    ("run", "submit_id", "送り直しても二重に並ばないための印。同じ印なら同じ作業になる"),
+    ("run", "uses", "この作業が使う居座り（kwb holder の名前）。始める前にほかの居座りは下ろすが、これは下ろさない"),
+    ("run", "cmd", "走らせるコマンド（-- のあとに書く）"),
+    ("serve", "", "サーバーを順番が来てから起こし、準備ができたら順番を返して居座りにする。ほかの作業の前には止めて下ろす（--uses NAME の作業の前は下ろさない）"),
+    ("serve", "name", "居座りの名前（kwb run --uses に書く名前）"),
+    ("serve", "ready", "準備ができたら成功するシェルのコマンド（curl -sf http://127.0.0.1:8088/health など）。なければ起こしてすぐ順番を返す"),
+    ("serve", "label", "何のサーバーか（表示用。既定は名前）"),
+    ("serve", "detach", "並べたらすぐ戻る（番号を出す）"),
+    ("serve", "wait_limit", "これだけ見たら戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
+    ("serve", "cmd", "起こすコマンド（-- のあとに書く）"),
+    ("status", "", "いまの様子"),
+    ("wait", "", "作業が終わるまで待ち、その終了コードで戻る"),
+    ("wait", "timeout", "これだけ待ったら戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
+    ("wait", "logs", "待つあいだログを流す"),
+    ("logs", "", "作業のログ"),
+    ("logs", "follow", "終わるまで流し続ける"),
+    ("logs", "tail", "最後のN行だけ"),
+    ("logs", "timeout", "-f でこれだけ見たら戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
+    ("show", "", "作業一つの詳しい様子"),
+    ("users", "", "窓口の外でGPUにつながっているプロセス"),
+    ("holder", "", "居座り（GPUにモデルを載せたまま待つサーバーなど）。作業を始める前に、その作業が使わない居座りを下ろす。名前なしで一覧、名前と -- のあとのコマンドで登録、--remove で外す。kwb comfy は自分のComfyUIを登録する"),
+    ("holder", "remove", "外す"),
+    ("holder", "release", "下ろすコマンド（-- のあとに書く）"),
+    ("hold", "", "一時停止（走っている作業は最後まで走る。次を始めない）"),
+    ("release", "", "一時停止をやめる"),
+    ("move", "", "順番を入れ替える（手で決めた順になる）"),
+    ("auto", "", "自動の並べ方に戻す"),
+    ("cancel", "", "取り消す"),
+    ("cancel", "force", "SIGTERMで止まらない作業をSIGKILLで落とす"),
+    ("daemon", "", "窓口を前で動かす"),
+];
+
+/// The command line with its help in the language people are spoken to in.
+fn command() -> clap::Command {
+    use clap::CommandFactory;
+    let (ja, epilog) = (kawaribanko_client::ja(), if kawaribanko_client::ja() { EPILOG_JA } else { EPILOG_EN });
+    let mut cmd = Cli::command().after_help(epilog).mut_subcommand("run", |c| c.after_help(epilog));
+    if ja {
+        for (sub, arg, text) in HELP_JA {
+            let set =
+                |c: clap::Command| if arg.is_empty() { c.about(*text) } else { c.mut_arg(*arg, |a| a.help(*text)) };
+            cmd = if sub.is_empty() { set(cmd) } else { cmd.mut_subcommand(*sub, set) };
+        }
+    }
+    cmd
 }
 
 /// This kwb, by its path: what holders' release commands call back.
@@ -226,11 +297,8 @@ fn call_raw(method: &str, path: &str, body: Option<&Value>, timeout: f64) -> Res
         let detail = serde_json::from_slice::<Value>(&r.body)
             .ok()
             .and_then(|v| v.get("error").and_then(Value::as_str).map(str::to_string));
-        fail(format!(
-            "kawaribanko: 窓口が {} を返した{}",
-            r.status,
-            detail.map(|d| format!(": {d}")).unwrap_or_default()
-        ));
+        let (code, detail) = (r.status, detail.map(|d| format!(": {d}")).unwrap_or_default());
+        fail(t!("kawaribanko: 窓口が {code} を返した{detail}", "kawaribanko: the queue answered {code}{detail}"));
     }
     serde_json::from_slice(&r.body).map_err(|e| Unreachable(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))
 }
@@ -246,10 +314,13 @@ fn call_t<T: DeserializeOwned>(method: &str, path: &str, body: Option<&Value>, t
 
 /// For one-shot commands: an unreachable daemon ends the command.
 fn must<T>(r: Result<T, Unreachable>) -> T {
-    r.unwrap_or_else(|Unreachable(e)| fail(format!("kawaribanko: 窓口に届かない: {e}")))
+    r.unwrap_or_else(|Unreachable(e)| {
+        fail(t!("kawaribanko: 窓口に届かない: {e}", "kawaribanko: the queue does not answer: {e}"))
+    })
 }
 
-const DAEMON_SETTINGS: [&str; 8] = ["HOME", "PORT", "TCP", "TICK", "HIGH", "STOP_AFTER", "RESUME_AFTER", "STALE"];
+const DAEMON_SETTINGS: [&str; 10] =
+    ["HOME", "PORT", "TCP", "TICK", "HIGH", "STOP_AFTER", "RESUME_AFTER", "STALE", "LEFT_QUIET", "LANG"];
 
 /// The long-lived daemon gets only what it needs, not the first caller's environment: no API keys
 /// lingering in its /proc environ for weeks, no job token (it would mistake itself for that job),
@@ -260,7 +331,18 @@ pub fn daemon_env(vars: impl Iterator<Item = (String, String)>) -> Vec<(String, 
     for (k, v) in vars {
         if k == "PATH" {
             path = v;
-        } else if ["HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "TZ", "XDG_RUNTIME_DIR"].contains(&k.as_str())
+        } else if [
+            "HOME",
+            "USER",
+            "LOGNAME",
+            "LANG",
+            "LC_ALL",
+            "LC_MESSAGES",
+            "TZ",
+            "XDG_RUNTIME_DIR",
+            "XDG_CONFIG_HOME",
+        ]
+        .contains(&k.as_str())
             || k.strip_prefix("KAWARIBANKO_").is_some_and(|s| DAEMON_SETTINGS.contains(&s))
         {
             keep.push((k, v));
@@ -287,11 +369,9 @@ fn ensure_daemon() {
     if std::fs::metadata(&log).is_ok_and(|m| m.len() > DAEMON_LOG_MAX) {
         let _ = std::fs::rename(&log, home.join("daemon.log.1")); // one old generation is kept
     }
-    let out = std::fs::OpenOptions::new()
-        .append(true)
-        .create(true)
-        .open(&log)
-        .unwrap_or_else(|e| fail(format!("kawaribanko: {} に書けない: {e}", log.display())));
+    let out = std::fs::OpenOptions::new().append(true).create(true).open(&log).unwrap_or_else(|e| {
+        fail(t!("kawaribanko: {} に書けない: {e}", "kawaribanko: cannot write {}: {e}", log.display()))
+    });
     let err = out.try_clone().unwrap_or_else(|e| fail(format!("kawaribanko: {e}")));
     let mut command = Command::new("/proc/self/exe");
     command.arg0("kwb");
@@ -310,7 +390,7 @@ fn ensure_daemon() {
         });
     }
     if let Err(e) = command.spawn() {
-        fail(format!("kawaribanko: 窓口を起こせなかった: {e}"));
+        fail(t!("kawaribanko: 窓口を起こせなかった: {e}", "kawaribanko: could not start the queue: {e}"));
     }
     for _ in 0..50 {
         std::thread::sleep(Duration::from_millis(100));
@@ -318,7 +398,11 @@ fn ensure_daemon() {
             return;
         }
     }
-    fail(format!("kawaribanko: 窓口が起動しなかった。{} を見て", log.display()));
+    fail(t!(
+        "kawaribanko: 窓口が起動しなかった。{} を見て",
+        "kawaribanko: the queue did not start; see {}",
+        log.display()
+    ));
 }
 
 pub fn parse_duration(text: &str) -> Result<f64, String> {
@@ -326,7 +410,12 @@ pub fn parse_duration(text: &str) -> Result<f64, String> {
     if t == "0" {
         return Ok(0.0);
     }
-    let err = || format!("時間として読めない: {text}（90s, 40m, 2h, 1h30m のように）");
+    let err = || {
+        t!(
+            "時間として読めない: {text}（90s, 40m, 2h, 1h30m のように）",
+            "not a length of time: {text} (like 90s, 40m, 2h, 1h30m)"
+        )
+    };
     let mut total = 0u64;
     let mut rest = t;
     let mut last_unit = 0; // h=1, m=2, s=3: each at most once, in this order
@@ -379,7 +468,7 @@ fn clock(seconds_from_now: Option<f64>) -> String {
     if unsafe { libc::localtime_r(&t, &mut tm) }.is_null() {
         return String::new();
     }
-    format!("（{:02}:{:02}ごろ）", tm.tm_hour, tm.tm_min)
+    t!("（{:02}:{:02}ごろ）", " (around {:02}:{:02})", tm.tm_hour, tm.tm_min)
 }
 
 fn describe(label: &Option<String>, cmd: &[String]) -> String {
@@ -407,7 +496,7 @@ fn who() -> String {
         } else if std::env::vars_os().any(|(k, _)| k.to_string_lossy().starts_with("CODEX_")) {
             "Codex".into()
         } else if std::io::stdin().is_terminal() {
-            "本人".into()
+            t!("本人", "owner")
         } else {
             "?".into()
         }
@@ -416,39 +505,42 @@ fn who() -> String {
     format!("{name} {tag}").trim().to_string()
 }
 
-fn gpu_words(state: &str) -> &str {
+fn gpu_words(state: &str) -> String {
     match state {
-        "free" => "空き",
-        "outside" => "窓口の外でGPUが使われている",
-        "unmeasurable" => "測れない",
-        other => other,
+        "free" => t!("空き", "free"),
+        "outside" => t!("窓口の外でGPUが使われている", "in use outside the queue"),
+        "unmeasurable" => t!("測れない", "cannot be read"),
+        other => other.to_string(),
     }
 }
 
 fn estimate_words(e: &Estimate) -> String {
     if e.seconds.is_none() {
-        return "見込みなし".into();
+        return t!("見込みなし", "no estimate");
     }
     if e.source == "history" {
-        let span = if e.count > 1 { format!("{}〜{}、", human(e.low), human(e.high)) } else { String::new() };
-        return format!("見込み{}（{span}実績{}件）", human(e.seconds), e.count);
+        let span = if e.count > 1 { t!("{}〜{}、", "{}-{}, ", human(e.low), human(e.high)) } else { String::new() };
+        return t!("見込み{}（{span}実績{}件）", "estimate {} ({span}{} past runs)", human(e.seconds), e.count);
     }
-    let fixed =
-        if e.count > 0 { format!("、過去の申告のずれで補正（{}件）", e.count) } else { String::new() };
-    format!("見込み{}（申告{fixed}）", human(e.seconds))
+    let fixed = if e.count > 0 {
+        t!("、過去の申告のずれで補正（{}件）", ", corrected by {} past declarations", e.count)
+    } else {
+        String::new()
+    };
+    t!("見込み{}（申告{fixed}）", "estimate {} (declared{fixed})", human(e.seconds))
 }
 
 fn ending_words(id: i64, state: &str, exit_code: Option<i64>, reason: &Option<String>) -> String {
-    let mut parts = vec![format!("#{id} は{}", state_words(state))];
+    let mut parts = vec![t!("#{id} は{}", "#{id} {}", state_words(state, kawaribanko_client::ja()))];
     if matches!(state, "done" | "failed") {
         if let Some(c) = exit_code {
-            parts.push(format!("終了コード {c}"));
+            parts.push(t!("終了コード {c}", "exit code {c}"));
         }
     }
     if let Some(r) = reason.as_ref().filter(|r| !r.is_empty()) {
         parts.push(r.clone());
     }
-    parts.join("、")
+    parts.join(if kawaribanko_client::ja() { "、" } else { ", " })
 }
 
 fn view_ending(j: &JobView) -> String {
@@ -461,8 +553,8 @@ fn detail_ending(j: &JobDetail) -> String {
 
 fn starts_words(starts_in: Option<f64>, because: &Option<String>) -> String {
     match (starts_in, because) {
-        (None, Some(why)) => format!("始まるまで不明（{why}）"),
-        _ => format!("始まるまで{}{}", human(starts_in), clock(starts_in)),
+        (None, Some(why)) => t!("始まるまで不明（{why}）", "start unknown ({why})"),
+        _ => t!("始まるまで{}{}", "starts in {}{}", human(starts_in), clock(starts_in)),
     }
 }
 
@@ -470,43 +562,54 @@ fn print_status(s: &Status) {
     let g = &s.gpu;
     let state = serde_json::to_value(g.state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     // "free" means nothing outside the window uses it; with a job running, it is not idle.
-    let words =
-        if state == "free" && !s.running.is_empty() { "窓口の作業が使用中" } else { gpu_words(&state) };
+    let words = if state == "free" && !s.running.is_empty() {
+        t!("窓口の作業が使用中", "in use by the queue")
+    } else {
+        gpu_words(&state)
+    };
     let mut line = format!("GPU: {words}");
     if let Some(u) = g.util {
-        line += &format!("  使用率 {u}%");
+        line += &t!("  使用率 {u}%", "  util {u}%");
     }
     if let (Some(used), Some(total)) = (g.mem_used, g.mem_total.filter(|t| *t != 0)) {
         line += &format!("  VRAM {:.1}/{:.0} GB", used as f64 / 1024.0, total as f64 / 1024.0);
     }
     println!("{line}");
     if state == "outside" {
-        println!("  （何が使っているかは kwb users）");
+        println!("{}", t!("  （何が使っているかは kwb users）", "  (kwb users shows what uses it)"));
     }
     if s.hold {
-        println!("本人が止めている（release で再開）");
+        println!("{}", t!("本人が止めている（release で再開）", "paused by the owner (kwb release resumes)"));
     }
     if s.mode == "manual" {
-        println!("順番は手で決めた順（auto で自動に戻す。待ちが空になれば自動に戻る）");
+        println!(
+            "{}",
+            t!(
+                "順番は手で決めた順（auto で自動に戻す。待ちが空になれば自動に戻る）",
+                "the order is set by hand (kwb auto goes back to automatic; so does an empty queue)"
+            )
+        );
     }
     for r in &s.running {
         let j = &r.job;
+        let (id, what, who) = (j.id, describe(&j.label, &j.cmd), j.session.as_deref().unwrap_or(""));
+        let (took, left, at) = (human(Some(r.elapsed)), human(r.remaining), clock(r.remaining));
+        let light = if j.light { t!("  軽い", "  light") } else { String::new() };
         println!(
-            "  走っている #{} {}  {}  {}経過  残り{}{}{}",
-            j.id,
-            describe(&j.label, &j.cmd),
-            j.session.as_deref().unwrap_or(""),
-            human(Some(r.elapsed)),
-            human(r.remaining),
-            clock(r.remaining),
-            if j.light { "  軽い" } else { "" }
+            "{}",
+            t!(
+                "  走っている #{id} {what}  {who}  {took}経過  残り{left}{at}{light}",
+                "  running #{id} {what}  {who}  {took} in  {left} left{at}{light}"
+            )
         );
         if let Some(at) = j.main_ended {
+            let (at, n) = (hhmm(at), j.left.len());
             println!(
-                "    コマンドは {} に終わった。残った{}個のプロセスを待っている（GPUもCPUもしばらく静かなら、置いて順番を返す。中身は kwb show {}）",
-                hhmm(at),
-                j.left.len(),
-                j.id
+                "{}",
+                t!(
+                    "    コマンドは {at} に終わった。残った{n}個のプロセスを待っている（GPUもCPUもしばらく静かなら、置いて順番を返す。中身は kwb show {id}）",
+                    "    the command ended at {at}; waiting for the {n} processes it left (when GPU and CPU stay quiet a while, they are left running and the turn goes on; kwb show {id} lists them)"
+                )
             );
         }
     }
@@ -520,25 +623,24 @@ fn print_status(s: &Status) {
             j.session.as_deref().unwrap_or(""),
             estimate_words(&j.estimate),
             starts_words(q.starts_in, &q.starts_in_unknown_because),
-            if j.light { "  軽い" } else { "" },
-            if q.moved_up_for_waiting { "  待ちが長いので前に出た" } else { "" }
+            if j.light { t!("  軽い", "  light") } else { String::new() },
+            if q.moved_up_for_waiting {
+                t!("  待ちが長いので前に出た", "  moved up after a long wait")
+            } else {
+                String::new()
+            }
         );
     }
     if s.running.is_empty() && s.queue.is_empty() {
-        println!("  何も並んでいない");
+        println!("{}", t!("  何も並んでいない", "  nothing queued"));
     }
     for j in &s.serving {
         let since = j.started_at.map(|t| now_secs() - t);
-        println!(
-            "  居座り #{} {}  {}  起きて{}",
-            j.id,
-            describe(&j.label, &j.cmd),
-            j.session.as_deref().unwrap_or(""),
-            human(since)
-        );
+        let (id, what, who, up) = (j.id, describe(&j.label, &j.cmd), j.session.as_deref().unwrap_or(""), human(since));
+        println!("{}", t!("  居座り #{id} {what}  {who}  起きて{up}", "  holder #{id} {what}  {who}  up {up}"));
     }
     if !s.recent.is_empty() {
-        println!("最近終わった作業");
+        println!("{}", t!("最近終わった作業", "recently ended"));
         for j in &s.recent {
             println!("  {}  {}", view_ending(j), describe(&j.label, &j.cmd));
         }
@@ -553,10 +655,10 @@ fn now_secs() -> f64 {
 /// Said when a job ended with much more VRAM held than while it ran.
 fn left_words(j: &JobDetail) -> Option<String> {
     let mib = j.vram_left?;
-    Some(format!(
-        "#{} のあと VRAM が {:.1} GB 増えたまま。登録のないサーバーが残っているなら、kwb serve で起こすと、ほかの作業の前に下ろせる",
-        j.id,
-        mib as f64 / 1024.0
+    let (id, gb) = (j.id, mib as f64 / 1024.0);
+    Some(t!(
+        "#{id} のあと VRAM が {gb:.1} GB 増えたまま。登録のないサーバーが残っているなら、kwb serve で起こすと、ほかの作業の前に下ろせる",
+        "after #{id}, {gb:.1} GB more VRAM stays in use. If a server it started is still up, start it with kwb serve so it can be let go before other jobs"
     ))
 }
 
@@ -748,7 +850,11 @@ pub fn tail_start(path: &Path, lines: u64) -> std::io::Result<u64> {
 
 fn still_running(id: i64) -> i32 {
     eprintln!(
-        "\nkawaribanko: #{id} は続いている。続きは kwb wait {id}、ログは kwb logs {id} -f、止めるなら kwb cancel {id}"
+        "\n{}",
+        t!(
+            "kawaribanko: #{id} は続いている。続きは kwb wait {id}、ログは kwb logs {id} -f、止めるなら kwb cancel {id}",
+            "kawaribanko: #{id} goes on. Wait with kwb wait {id}, follow with kwb logs {id} -f, stop with kwb cancel {id}"
+        )
     );
     STILL_RUNNING
 }
@@ -763,7 +869,13 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
     let mut last_note: Option<Instant> = None;
     let mut last_said = String::new();
     let unreachable = || {
-        eprintln!("kawaribanko: 窓口に届かない。#{id} は続いているはず。続きは kwb wait {id}");
+        eprintln!(
+            "{}",
+            t!(
+                "kawaribanko: 窓口に届かない。#{id} は続いているはず。続きは kwb wait {id}",
+                "kawaribanko: the queue does not answer. #{id} should go on; wait with kwb wait {id}"
+            )
+        );
         STILL_RUNNING
     };
     loop {
@@ -791,11 +903,8 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
             };
             if let Some(place) = s.queue.iter().position(|q| q.job.id == id) {
                 let mine = &s.queue[place];
-                let said = format!(
-                    "#{id} は待ち {} 番目、{}",
-                    place + 1,
-                    starts_words(mine.starts_in, &mine.starts_in_unknown_because)
-                );
+                let (n, starts) = (place + 1, starts_words(mine.starts_in, &mine.starts_in_unknown_because));
+                let said = t!("#{id} は待ち {n} 番目、{starts}", "#{id} is number {n} in the queue, {starts}");
                 if said != last_said || last_note.is_none_or(|t| t.elapsed() > Duration::from_secs(60)) {
                     eprintln!("kawaribanko: {said}");
                     last_said = said;
@@ -824,11 +933,17 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
         }
         if j.state == "serving" {
             let name = j.serve.as_deref().unwrap_or("");
-            eprintln!("kawaribanko: #{id} の {name} が起きた。ほかの作業の前に下ろされる（kwb run --uses '{name}' の作業の前は下ろされない）");
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: #{id} の {name} が起きた。ほかの作業の前に下ろされる（kwb run --uses '{name}' の作業の前は下ろされない）",
+                    "kawaribanko: #{id} {name} is up. It is let go before other jobs (not before kwb run --uses '{name}')"
+                )
+            );
             return 0;
         }
         if !ACTIVE.contains(&j.state.as_str()) {
-            let where_log = j.log.as_ref().map(|l| format!("。ログは {l}")).unwrap_or_default();
+            let where_log = j.log.as_ref().map(|l| t!("。ログは {l}", "; log: {l}")).unwrap_or_default();
             eprintln!("kawaribanko: {}{where_log}", detail_ending(&j));
             if let Some(words) = left_words(&j) {
                 eprintln!("kawaribanko: {words}");
@@ -843,10 +958,17 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
     // Stopped.
     if cancel_while_queued {
         // The daemon decides under its lock whether it is still waiting.
-        let body = json!({"reason": "並べたコマンドが待っているあいだに止められた", "if_queued": true});
+        let reason = t!(
+            "並べたコマンドが待っているあいだに止められた",
+            "the command that queued it was stopped while it waited"
+        );
+        let body = json!({"reason": reason, "if_queued": true});
         if let Ok(r) = call::<Value>("POST", &format!("/jobs/{id}/cancel"), Some(&body)) {
             if r.get("result").and_then(Value::as_str) == Some("cancelled") {
-                eprintln!("\nkawaribanko: 待っていた #{id} を取り消した");
+                eprintln!(
+                    "\n{}",
+                    t!("kawaribanko: 待っていた #{id} を取り消した", "kawaribanko: cancelled #{id}, which was waiting")
+                );
                 return 130;
             }
         }
@@ -877,7 +999,7 @@ fn cmd_holder(name: Option<String>, remove: bool, release: Vec<String>) -> i32 {
     let Some(name) = name else {
         let all = all.as_object().cloned().unwrap_or_default();
         if all.is_empty() {
-            println!("居座りはない");
+            println!("{}", t!("居座りはない", "no holders"));
         }
         for (name, argv) in all {
             let words: Vec<&str> = argv.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
@@ -896,7 +1018,7 @@ fn cmd_holder(name: Option<String>, remove: bool, release: Vec<String>) -> i32 {
             0
         }
         None => {
-            eprintln!("kawaribanko: {name} という居座りはない");
+            eprintln!("{}", t!("kawaribanko: {name} という居座りはない", "kawaribanko: no holder named {name}"));
             1
         }
     }
@@ -921,12 +1043,17 @@ fn cmd_run(
         cmd.remove(0);
     }
     if cmd.is_empty() {
-        fail("kawaribanko: -- のあとにコマンドがない");
+        fail(t!("kawaribanko: -- のあとにコマンドがない", "kawaribanko: no command after --"));
     }
     ensure_daemon();
-    let cwd = std::env::current_dir().unwrap_or_else(|e| fail(format!("kawaribanko: いまの場所が分からない: {e}")));
+    let cwd = std::env::current_dir().unwrap_or_else(|e| {
+        fail(t!("kawaribanko: いまの場所が分からない: {e}", "kawaribanko: cannot tell the current folder: {e}"))
+    });
     let Some(cwd) = cwd.to_str() else {
-        fail("kawaribanko: いまの場所の名前が UTF-8 でないので渡せない")
+        fail(t!(
+            "kawaribanko: いまの場所の名前が UTF-8 でないので渡せない",
+            "kawaribanko: the current folder's name is not UTF-8"
+        ))
     };
     let mut env = serde_json::Map::new();
     for (k, v) in std::env::vars_os() {
@@ -934,7 +1061,14 @@ fn cmd_run(
             (Some(k), Some(v)) => {
                 env.insert(k.into(), Value::String(v.into()));
             }
-            _ => eprintln!("kawaribanko: UTF-8 でない環境変数 {} は作業に渡さない", k.to_string_lossy()),
+            _ => eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: UTF-8 でない環境変数 {} は作業に渡さない",
+                    "kawaribanko: {} is not UTF-8; the job does not get it",
+                    k.to_string_lossy()
+                )
+            ),
         }
     }
     let (serve, ready) = serve.unzip();
@@ -949,9 +1083,14 @@ fn cmd_run(
         // Sent again with the same submit_id, so it cannot be queued twice.
         match call_t::<Value>("POST", "/jobs", Some(&body), 10.0) {
             Ok(v) => {
-                break v.get("id").and_then(Value::as_i64).unwrap_or_else(|| fail("kawaribanko: 番号が返らなかった"))
+                break v
+                    .get("id")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_else(|| fail(t!("kawaribanko: 番号が返らなかった", "kawaribanko: no job ID came back")))
             }
-            Err(Unreachable(e)) if attempt == 4 => fail(format!("kawaribanko: 窓口に届かない: {e}")),
+            Err(Unreachable(e)) if attempt == 4 => {
+                fail(t!("kawaribanko: 窓口に届かない: {e}", "kawaribanko: the queue does not answer: {e}"))
+            }
             Err(_) => {
                 attempt += 1;
                 std::thread::sleep(Duration::from_millis(500));
@@ -959,7 +1098,7 @@ fn cmd_run(
             }
         }
     };
-    eprintln!("kawaribanko: #{id} を並べた");
+    eprintln!("{}", t!("kawaribanko: #{id} を並べた", "kawaribanko: queued #{id}"));
     if detach {
         println!("{id}");
         return 0;
@@ -971,7 +1110,7 @@ fn cmd_run(
 /// limit whether or not the job has started).
 fn cmd_logs(id: i64, follow_on: bool, tail: Option<i64>, timeout: Option<f64>) -> i32 {
     if tail.is_some_and(|t| t < 0) {
-        fail("kawaribanko: --tail は0以上");
+        fail(t!("kawaribanko: --tail は0以上", "kawaribanko: --tail must be 0 or more"));
     }
     let j: JobDetail = must(call("GET", &format!("/jobs/{id}"), None));
     let active = ACTIVE.contains(&j.state.as_str());
@@ -995,7 +1134,14 @@ fn cmd_logs(id: i64, follow_on: bool, tail: Option<i64>, timeout: Option<f64>) -
         None => {
             // Not written yet, or already tidied away.
             if !follow_on || !active {
-                eprintln!("kawaribanko: #{id} のログはない（{}）", state_words(&j.state));
+                eprintln!(
+                    "{}",
+                    t!(
+                        "kawaribanko: #{id} のログはない（{}）",
+                        "kawaribanko: #{id} has no log ({})",
+                        state_words(&j.state, kawaribanko_client::ja())
+                    )
+                );
             }
         }
     }
@@ -1012,29 +1158,34 @@ fn cmd_show(id: i64, as_json: bool) -> i32 {
         return 0;
     }
     println!("#{} {}  {}", j.id, describe(&j.label, &j.cmd), j.session.as_deref().unwrap_or(""));
-    println!("  状態: {}", detail_ending(&j));
+    println!("{}", t!("  状態: {}", "  state: {}", detail_ending(&j)));
     if let Some(started) = j.started_at {
         let end = j.ended_at.unwrap_or_else(now_secs);
-        println!(
-            "  かかった時間: {}{}",
-            human(Some(end - started)),
-            match (j.ended_at, j.state.as_str()) {
-                (None, "serving") => "（居座っている）",
-                (None, _) => "（走っている）",
-                _ => "",
-            }
-        );
+        let took = human(Some(end - started));
+        let still = match (j.ended_at, j.state.as_str()) {
+            (None, "serving") => t!("（居座っている）", " (up as a holder)"),
+            (None, _) => t!("（走っている）", " (running)"),
+            _ => String::new(),
+        };
+        println!("{}", t!("  かかった時間: {took}{still}", "  took: {took}{still}"));
     }
-    println!("  コマンド: {}", j.cmd.join(" "));
-    println!("  場所: {}", j.cwd);
+    println!("{}", t!("  コマンド: {}", "  command: {}", j.cmd.join(" ")));
+    println!("{}", t!("  場所: {}", "  folder: {}", j.cwd));
     if let Some(log) = &j.log {
-        println!("  ログ: {log}");
+        println!("{}", t!("  ログ: {log}", "  log: {log}"));
     }
     if let Some(words) = left_words(&j) {
         println!("  {words}");
     }
     if let Some(at) = j.main_ended {
-        println!("  コマンドは {} に終わった。残っているプロセス:", hhmm(at));
+        println!(
+            "{}",
+            t!(
+                "  コマンドは {} に終わった。残っているプロセス:",
+                "  the command ended at {}; processes left:",
+                hhmm(at)
+            )
+        );
         for p in &j.left {
             println!("    {p}");
         }
@@ -1043,16 +1194,24 @@ fn cmd_show(id: i64, as_json: bool) -> i32 {
 }
 
 fn cmd_cancel(id: i64, force: bool) -> i32 {
-    let reason = format!("kwb cancel で取り消した（{}）{}", who(), if force { "、強制" } else { "" });
+    let reason = if force {
+        t!("kwb cancel で取り消した（{}）、強制", "cancelled with kwb cancel ({}), forced", who())
+    } else {
+        t!("kwb cancel で取り消した（{}）", "cancelled with kwb cancel ({})", who())
+    };
     let r: Value = must(call("POST", &format!("/jobs/{id}/cancel"), Some(&json!({"reason": reason, "force": force}))));
     let result = r.get("result").and_then(Value::as_str).unwrap_or("");
     let words = match result {
-        "cancelled" => format!("待っていた #{id} を取り消した"),
+        "cancelled" => t!("待っていた #{id} を取り消した", "cancelled #{id}, which was waiting"),
         "stopping" => {
-            format!("#{id} を止めている（{}）。止まらなければ --force", if force { "SIGKILL" } else { "SIGTERM" })
+            let sig = if force { "SIGKILL" } else { "SIGTERM" };
+            t!(
+                "#{id} を止めている（{sig}）。止まらなければ --force",
+                "stopping #{id} ({sig}); if it does not stop, --force"
+            )
         }
-        "ended" => format!("#{id} はもう終わっている"),
-        "missing" => format!("#{id} という作業はない"),
+        "ended" => t!("#{id} はもう終わっている", "#{id} has already ended"),
+        "missing" => t!("#{id} という作業はない", "no job #{id}"),
         other => format!("#{id}: {other}"),
     };
     eprintln!("kawaribanko: {words}");
@@ -1083,7 +1242,8 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
         let deadline = began + Duration::from_secs(if force { 55 } else { 30 });
         while Instant::now() < deadline {
             if !asked {
-                let body = json!({"reason": "ほかの作業のために下ろした", "force": force});
+                let reason = t!("ほかの作業のために下ろした", "let go for another job");
+                let body = json!({"reason": reason, "force": force});
                 asked = call::<Value>("POST", &format!("/jobs/{id}/cancel"), Some(&body)).is_ok();
             }
             match call::<JobDetail>("GET", &format!("/jobs/{id}"), None) {
@@ -1094,12 +1254,18 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
             std::thread::sleep(Duration::from_millis(250));
         }
         if !asked {
-            eprintln!("kawaribanko: 窓口に届かず、#{id} を下ろせなかった");
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: 窓口に届かず、#{id} を下ろせなかった",
+                    "kawaribanko: the queue does not answer; #{id} was not let go"
+                )
+            );
             return 1;
         }
         asked = false;
         if force {
-            eprintln!("kawaribanko: #{id} が止まらない");
+            eprintln!("{}", t!("kawaribanko: #{id} が止まらない", "kawaribanko: #{id} does not stop"));
             return 1;
         }
         force = true;
@@ -1117,18 +1283,23 @@ fn external(words: Vec<OsString>) -> i32 {
     let e = std::process::Command::new(&path).args(rest).env("KWB", me()).exec();
     if e.kind() == std::io::ErrorKind::NotFound {
         eprintln!(
-            "kawaribanko: {} というコマンドはない（{program} も見つからない）。kwb --help で一覧が出る",
-            name.to_string_lossy()
+            "{}",
+            t!(
+                "kawaribanko: {} というコマンドはない（{program} も見つからない）。kwb --help で一覧が出る",
+                "kawaribanko: no command {} (and no {program} found). kwb --help lists them",
+                name.to_string_lossy()
+            )
         );
     } else {
-        eprintln!("kawaribanko: {program} を起こせない: {e}");
+        eprintln!("{}", t!("kawaribanko: {program} を起こせない: {e}", "kawaribanko: cannot start {program}: {e}"));
     }
     2
 }
 
 pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
     // Arguments that are not UTF-8 are refused by clap with a message, not a panic.
-    let cli = Cli::parse_from(args);
+    use clap::FromArgMatches;
+    let cli = Cli::from_arg_matches(&command().get_matches_from(args)).unwrap_or_else(|e| e.exit());
     match cli.command {
         Cmd::Daemon => daemon::serve(),
         Cmd::External(words) => external(words),
@@ -1190,7 +1361,10 @@ pub fn main(args: Vec<std::ffi::OsString>) -> i32 {
                     let body = json!({"id": id, "top": top, "last": last, "before": before, "version": s.version});
                     let r: Value = must(call("POST", "/move", Some(&body)));
                     if r.get("ok") != Some(&Value::Bool(true)) {
-                        fail("kawaribanko: 動かせなかった（待っていない作業か、そのあいだに順番が変わった）");
+                        fail(t!(
+                            "kawaribanko: 動かせなかった（待っていない作業か、そのあいだに順番が変わった）",
+                            "kawaribanko: could not move it (not a waiting job, or the order changed meanwhile)"
+                        ));
                     }
                     print_status(&must(call("GET", "/status", None)));
                     0
@@ -1255,10 +1429,10 @@ mod tests {
 
     #[test]
     fn times_and_names_for_people() {
-        assert_eq!(human(None), "不明");
-        assert_eq!(human(Some(59.9)), "59秒");
-        assert_eq!(human(Some(125.0)), "2分");
-        assert_eq!(human(Some(3720.0)), "1時間2分");
+        assert_eq!(human(None), t!("不明", "unknown"));
+        assert_eq!(human(Some(59.9)), t!("59秒", "59s"));
+        assert_eq!(human(Some(125.0)), t!("2分", "2m"));
+        assert_eq!(human(Some(3720.0)), t!("1時間2分", "1h 2m"));
         let long: Vec<String> = vec!["x".repeat(70)];
         let d = describe(&None, &long);
         assert_eq!(d.chars().count(), 57);

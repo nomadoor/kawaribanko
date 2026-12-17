@@ -227,22 +227,84 @@ pub fn kwb() -> PathBuf {
     PathBuf::from("kwb")
 }
 
-/// A length of time for people: "45秒", "12分", "2時間5分", "不明".
+// --- language ---------------------------------------------------------------------------------
+
+/// Whether people are spoken to in Japanese, decided once: `KAWARIBANKO_LANG`, then `lang` in
+/// `~/.config/kawaribanko/config.toml` (what `kwb setup` writes), then the locale (`LC_ALL`,
+/// `LC_MESSAGES`, `LANG`). Anything but `ja…` is English.
+pub fn ja() -> bool {
+    static JA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *JA.get_or_init(|| lang_from(|k| std::env::var(k).ok(), config_value("lang")).starts_with("ja"))
+}
+
+fn lang_from(env: impl Fn(&str) -> Option<String>, configured: Option<String>) -> String {
+    let set = |v: Option<String>| v.filter(|v| !v.is_empty());
+    set(env("KAWARIBANKO_LANG"))
+        .or(set(configured))
+        .or_else(|| ["LC_ALL", "LC_MESSAGES", "LANG"].iter().find_map(|k| set(env(k))))
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+}
+
+/// `~/.config/kawaribanko` (or under `XDG_CONFIG_HOME`).
+pub fn config_dir() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| user_home().join(".config"))
+        .join("kawaribanko")
+}
+
+/// One `key = "value"` line of `config.toml`. Only flat string values: the file is kwb's own.
+pub fn config_value(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(config_dir().join("config.toml")).ok()?;
+    text.lines().find_map(|line| {
+        let (k, v) = line.split_once('=')?;
+        (k.trim() == key).then(|| v.trim().trim_matches('"').to_string())
+    })
+}
+
+/// `t!("日本語 {x}", "English {x}")`: the text in the language people are spoken to in.
+/// Both are format strings and may capture the same variables.
+#[macro_export]
+macro_rules! t {
+    ($ja:literal, $en:literal $(,)?) => {
+        if $crate::ja() { format!($ja) } else { format!($en) }
+    };
+    ($ja:literal, $en:literal, $($arg:tt)*) => {
+        if $crate::ja() { format!($ja, $($arg)*) } else { format!($en, $($arg)*) }
+    };
+}
+
+/// A length of time for people: "45秒", "12分", "2時間5分", "不明" (or "45s", "12m", "2h 5m", "unknown").
 pub fn human(seconds: Option<f64>) -> String {
-    let Some(s) = seconds.filter(|s| s.is_finite()) else { return "不明".into() };
+    let Some(s) = seconds.filter(|s| s.is_finite()) else { return t!("不明", "unknown") };
     let s = s.max(0.0) as i64;
+    let (h, m) = (s / 3600, s % 3600 / 60);
     if s < 60 {
-        format!("{s}秒")
+        t!("{s}秒", "{s}s")
     } else if s < 3600 {
-        format!("{}分", s / 60)
+        t!("{m}分", "{m}m")
     } else {
-        format!("{}時間{}分", s / 3600, s % 3600 / 60)
+        t!("{h}時間{m}分", "{h}h {m}m")
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_language_comes_from_the_setting_then_the_config_then_the_locale() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| pairs.iter().find(|(n, _)| *n == k).map(|(_, v)| v.to_string())
+        };
+        assert_eq!(lang_from(env(&[("LANG", "ja_JP.UTF-8")]), None), "ja_jp.utf-8");
+        assert_eq!(lang_from(env(&[("LANG", "ja_JP.UTF-8")]), Some("en".into())), "en");
+        assert_eq!(lang_from(env(&[("KAWARIBANKO_LANG", "ja"), ("LANG", "C")]), Some("en".into())), "ja");
+        assert_eq!(lang_from(env(&[("LC_ALL", ""), ("LANG", "C.UTF-8")]), None), "c.utf-8");
+        assert_eq!(lang_from(env(&[]), None), "");
+    }
 
     #[test]
     fn a_response_is_cut_at_its_length() {

@@ -7,6 +7,7 @@
 mod comfy;
 mod ws;
 
+use kawaribanko_client::t;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -15,25 +16,23 @@ use clap::Parser;
 use kawaribanko_client as client;
 use serde_json::{json, Value};
 
-/// ComfyUIの生成を一本、順番を待ってから投げ、終わるまでを一つの作業にする
 #[derive(Parser)]
-#[command(name = "kwb comfy", version)]
+#[command(name = "kwb comfy", version, about = t!(
+    "ComfyUIの生成を一本、順番を待ってから投げ、終わるまでを一つの作業にする",
+    "Send one ComfyUI generation in its turn, as one job until it finishes"
+))]
 struct Args {
-    /// ComfyUIの「Export (API)」で保存したワークフロー
+    #[arg(help = t!("ComfyUIの「Export (API)」で保存したワークフロー", "A workflow saved with ComfyUI's \"Export (API)\""))]
     workflow: String,
-    /// ComfyUIのポート
-    #[arg(long)]
+    #[arg(long, help = t!("ComfyUIのポート", "ComfyUI's port"))]
     port: u16,
     #[arg(long, default_value = "127.0.0.1")]
     host: String,
-    /// 何の作業か（既定は ComfyUI とワークフローの名前）
-    #[arg(long)]
+    #[arg(long, help = t!("何の作業か（既定は ComfyUI とワークフローの名前）", "What the job is (by default ComfyUI and the workflow's name)"))]
     label: Option<String>,
-    /// 見込みに使う作業の種類（既定は comfy:ワークフローの名前）
-    #[arg(long)]
+    #[arg(long, help = t!("見込みに使う作業の種類（既定は comfy:ワークフローの名前）", "The kind of job, for the estimate (by default comfy:WORKFLOW-NAME)"))]
     key: Option<String>,
-    /// kwb run --eta と同じ
-    #[arg(long)]
+    #[arg(long, help = t!("kwb run --eta と同じ", "As kwb run --eta"))]
     eta: Option<String>,
     #[arg(long)]
     after: Option<i64>,
@@ -45,8 +44,10 @@ struct Args {
     wait_limit: Option<String>,
     #[arg(long)]
     submit_id: Option<String>,
-    /// kwb serve で起こしたComfyUIなら、その名前。そのサーバーは下ろさずに使い、居座りの登録もしない
-    #[arg(long)]
+    #[arg(long, help = t!(
+        "kwb serve で起こしたComfyUIなら、その名前。そのサーバーは下ろさずに使い、居座りの登録もしない",
+        "For a ComfyUI started with kwb serve, its name: it is used without being let go, and not registered as a holder"
+    ))]
     uses: Option<String>,
 }
 
@@ -77,7 +78,7 @@ fn queue(a: Args) -> i32 {
     let path = match std::fs::canonicalize(&a.workflow) {
         Ok(p) => p,
         Err(e) => {
-            eprintln!("kawaribanko: {} を読めない: {e}", a.workflow);
+            eprintln!("{}", t!("kawaribanko: {} を読めない: {e}", "kawaribanko: cannot read {}: {e}", a.workflow));
             return 1;
         }
     };
@@ -108,7 +109,11 @@ fn queue(a: Args) -> i32 {
             // An old daemon, or the name taken by a server of kwb serve: the generation
             // still goes, its models stay loaded.
             eprintln!(
-                "kawaribanko: このComfyUIを居座りとして登録できなかった（窓口が古いか、同じ名前の kwb serve がある）"
+                "{}",
+                t!(
+                    "kawaribanko: このComfyUIを居座りとして登録できなかった（窓口が古いか、同じ名前の kwb serve がある）",
+                    "kawaribanko: could not register this ComfyUI as a holder (an old queue, or a kwb serve of the same name)"
+                )
             );
             holder
         }
@@ -135,6 +140,6 @@ fn queue(a: Args) -> i32 {
     }
     run.args(["--", &me, "__run"]).arg(&path).args(["--host", &a.host, "--port", &a.port.to_string()]);
     let e = run.exec();
-    eprintln!("kawaribanko: {} を起こせない: {e}", kwb.display());
+    eprintln!("{}", t!("kawaribanko: {} を起こせない: {e}", "kawaribanko: cannot start {}: {e}", kwb.display()));
     1
 }

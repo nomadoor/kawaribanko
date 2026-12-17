@@ -60,17 +60,38 @@ function moveOrder(all, keysAfter, key, version) {
   return { op: 'move', ids, before, version };
 }
 
-const GPU_WORDS = { free: 'idle', outside: '窓口の外で使用中', unmeasurable: 'GPUが測れない' };
+// The page's words in Japanese and English; Rust says which (the `language` command).
+const WORDS = {
+  ja: {
+    outside: '窓口の外で使用中', unmeasurable: 'GPUが測れない', connecting: '接続中…', checking: '記録を照合中…',
+    paused: '一時停止中', resume: '再開', pause: '一時停止', reorder: '順番を動かす', backToAuto: '自動に戻す', auto: '自動',
+    expand: '広げる', collapse: '畳む', on: 'オン', off: 'オフ', fromTray: 'トレイから出す', onDesktop: 'デスクトップに置く',
+    settings: '設定', putAway: 'しまう', back: '戻る', opacity: '背景の透明度', placement: '置き方', onTop: 'いつも手前',
+    atLogin: 'ログインで起こす', order: '並べ方'
+  },
+  en: {
+    outside: 'In use outside the queue', unmeasurable: "Can't read the GPU", connecting: 'Connecting…', checking: 'Checking records…',
+    paused: 'Paused', resume: 'Resume', pause: 'Pause', reorder: 'Move in the queue', backToAuto: 'Back to auto', auto: 'Auto',
+    expand: 'Expand', collapse: 'Collapse', on: 'On', off: 'Off', fromTray: 'From the tray', onDesktop: 'On the desktop',
+    settings: 'Settings', putAway: 'Back to the tray', back: 'Back', opacity: 'Background opacity', placement: 'Placement',
+    onTop: 'Always on top', atLogin: 'Start at login', order: 'Order'
+  }
+};
+let lang = 'en';
+function setLang(code) { lang = code === 'ja' ? 'ja' : 'en' }
+function t(key) { return WORDS[lang][key] }
+
+const GPU_WORDS = { free: () => 'idle', outside: () => t('outside'), unmeasurable: () => t('unmeasurable') };
 
 // One lane per running job, each with its own progress; when nothing runs, one quiet lane says
 // why. Jobs on another PC (a `pc` field, for later) are told apart by colour.
 function lanesOf(status, error) {
   if (error) return [{ icon: 'warn', name: error, seconds: null, fill: 0, idle: true }];
-  if (!status) return [{ icon: 'idle', name: '接続中…', seconds: null, fill: 0, idle: true }];
+  if (!status) return [{ icon: 'idle', name: t('connecting'), seconds: null, fill: 0, idle: true }];
   if (!status.running.length) {
-    let name = GPU_WORDS[status.gpu.state] || status.gpu.state, icon = 'idle';
-    if (!status.ready) name = '記録を照合中…';
-    else if (status.hold) name = '一時停止中';
+    let name = GPU_WORDS[status.gpu.state] ? GPU_WORDS[status.gpu.state]() : status.gpu.state, icon = 'idle';
+    if (!status.ready) name = t('checking');
+    else if (status.hold) name = t('paused');
     else if (status.gpu.state === 'outside' || status.gpu.state === 'unmeasurable') icon = 'warn';
     return [{ icon, name, seconds: null, fill: 0, idle: true }];
   }
@@ -96,7 +117,7 @@ function summaryOf(status, error) {
   return { run: status.running.length, wait: status.queue.length, paused: status.hold, soonest, why };
 }
 
-if (typeof module !== 'undefined') module.exports = { fmt, nameOf, iconFor, groups, moveOrder, lanesOf, summaryOf };
+if (typeof module !== 'undefined') module.exports = { WORDS, setLang, t, fmt, nameOf, iconFor, groups, moveOrder, lanesOf, summaryOf };
 
 // ---- the page ----
 
@@ -193,14 +214,14 @@ if (typeof document !== 'undefined') {
     shownHeld = held;
     // Same weight as the other header buttons; only while paused it turns to the accent.
     put('play', dotIcon(held ? 'play' : 'pause', 2.6, held ? ACC : '#c9c8ce'));
-    $('play').setAttribute('aria-label', held ? '再開' : '一時停止')
+    $('play').setAttribute('aria-label', t(held ? 'resume' : 'pause'))
   }
 
   function rowFor(g) {
     const r = el('div', 'row'); r.title = g.jobs.map(j => '#' + j.id + ' ' + nameOf(j)).join('\n'); r.key = g.key;
     const ic = el('span', 'ic'); ic.append(pix(g.icon, 2.4));
     const nm = el('span', 'nm', g.name); if (g.jobs.length > 1) nm.append(el('span', 'n', '×' + g.jobs.length));
-    const gp = el('span', 'grip'); gp.setAttribute('role', 'button'); gp.setAttribute('aria-label', '順番を動かす'); gp.append(grip());
+    const gp = el('span', 'grip'); gp.setAttribute('role', 'button'); gp.setAttribute('aria-label', t('reorder')); gp.append(grip());
     gp.onpointerdown = e => drag(e, r, gp);
     r.append(ic, nm, el('span', 't', fmt(g.total)), gp); return r
   }
@@ -256,8 +277,8 @@ if (typeof document !== 'undefined') {
     if (mode !== shownMode) {
       shownMode = mode;
       const order = $('order'); order.replaceChildren();
-      if (mode === 'manual') { const a = el('span', 'act', '自動に戻す'); a.setAttribute('role', 'button'); a.onclick = () => order_('auto').catch(() => {}); order.append(a) }
-      else order.append(el('span', null, mode ? '自動' : '–'));
+      if (mode === 'manual') { const a = el('span', 'act', t('backToAuto')); a.setAttribute('role', 'button'); a.onclick = () => order_('auto').catch(() => {}); order.append(a) }
+      else order.append(el('span', null, mode ? t('auto') : '–'));
     }
     drawPerf();
   }
@@ -352,7 +373,7 @@ if (typeof document !== 'undefined') {
     view = v;
     $('full').hidden = v !== 'full'; $('settings').hidden = v !== 'settings';
     $('kw').classList.toggle('folded', v === 'mini');
-    put('fold', dotIcon(v === 'mini' ? 'down' : 'up', 2.2, '#c9c8ce')); $('fold').setAttribute('aria-label', v === 'mini' ? '広げる' : '畳む');
+    put('fold', dotIcon(v === 'mini' ? 'down' : 'up', 2.2, '#c9c8ce')); $('fold').setAttribute('aria-label', t(v === 'mini' ? 'expand' : 'collapse'));
     if (v !== 'settings') localStorage.setItem('view', v);
     draw()
   }
@@ -374,7 +395,7 @@ if (typeof document !== 'undefined') {
   $('op').value = clear; setClear(clear);
   $('op').oninput = e => setClear(Number(e.target.value));
   const setTop = on => {
-    $('top').textContent = on ? 'オン' : 'オフ'; $('top').classList.toggle('on', on); localStorage.setItem('top', on ? '1' : '0');
+    $('top').textContent = t(on ? 'on' : 'off'); $('top').classList.toggle('on', on); localStorage.setItem('top', on ? '1' : '0');
     T.core.invoke('set_on_top', { on }).catch(() => {})
   };
   $('top').onclick = () => setTop(!$('top').classList.contains('on'));
@@ -382,7 +403,7 @@ if (typeof document !== 'undefined') {
   // Out of the tray (beside the icon, away on a click elsewhere) or kept on the desktop. Out of
   // the tray it is always in front while out, so "いつも手前" is for the desktop only.
   const showPlace = tray => {
-    $('place').textContent = tray ? 'トレイから出す' : 'デスクトップに置く'; $('place').classList.toggle('on', tray);
+    $('place').textContent = t(tray ? 'fromTray' : 'onDesktop'); $('place').classList.toggle('on', tray);
     $('toprow').hidden = tray
   };
   $('place').onclick = () => {
@@ -391,7 +412,7 @@ if (typeof document !== 'undefined') {
   };
   invoke('placement').then(tray => { if (tray != null) showPlace(tray) });
   // Starting with the login lives in Windows (the Run key), not in the page's storage.
-  const showAuto = on => { $('auto').textContent = on ? 'オン' : 'オフ'; $('auto').classList.toggle('on', on) };
+  const showAuto = on => { $('auto').textContent = t(on ? 'on' : 'off'); $('auto').classList.toggle('on', on) };
   $('auto').onclick = () => invoke('autostart', { on: !$('auto').classList.contains('on') }).then(on => { if (on != null) showAuto(on) });
   invoke('autostart', {}).then(on => { if (on != null) showAuto(on) });
 
@@ -438,5 +459,15 @@ if (typeof document !== 'undefined') {
   T.event.listen('pc', ev => { pc = ev.payload; if (!dragging) drawPerf() });
   T.core.invoke('last').then(line => { if (line && !status && !error) hear(line) }).catch(() => {});
 
-  show(localStorage.getItem('view') === 'mini' ? 'mini' : 'full');
+  // The words follow the language Rust chose (index.html holds only their keys).
+  const words = () => {
+    document.documentElement.lang = lang;
+    for (const e of document.querySelectorAll('[data-t]')) e.textContent = t(e.dataset.t);
+    for (const e of document.querySelectorAll('[data-t-label]')) e.setAttribute('aria-label', t(e.dataset.tLabel));
+    for (const id of ['top', 'auto']) $(id).textContent = t($(id).classList.contains('on') ? 'on' : 'off');
+    $('place').textContent = t($('place').classList.contains('on') ? 'fromTray' : 'onDesktop');
+    shownHeld = null; shownMode = null; // drawn again in the language
+  };
+  const start = code => { setLang(code); words(); show(localStorage.getItem('view') === 'mini' ? 'mini' : 'full') };
+  T.core.invoke('language').then(start, () => start('en'));
 }

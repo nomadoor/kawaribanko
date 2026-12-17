@@ -17,6 +17,7 @@
 //!   is the one running, and leaves the others alone. A ComfyUI older than 0.3.57 stops whatever
 //!   runs when told to interrupt, so there this prompt is left to finish instead.
 
+use kawaribanko_client::t;
 use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -89,13 +90,16 @@ pub fn interrupts_by_id(version: &str) -> bool {
 }
 
 /// The prompt to send: a workflow saved in the API format, as is or under "prompt".
-pub fn prompt_of(workflow: &Value) -> Result<Value, &'static str> {
+pub fn prompt_of(workflow: &Value) -> Result<Value, String> {
     if workflow.get("nodes").is_some_and(Value::is_array) {
-        return Err("これは画面用の形のワークフロー。ComfyUIの「Export (API)」で保存したものを渡す");
+        return Err(t!(
+            "これは画面用の形のワークフロー。ComfyUIの「Export (API)」で保存したものを渡す",
+            "this is a workflow in the UI format; give one saved with ComfyUI's \"Export (API)\""
+        ));
     }
     let p = workflow.get("prompt").filter(|p| p.is_object()).unwrap_or(workflow);
     if !p.is_object() || p.as_object().is_some_and(|m| m.is_empty()) {
-        return Err("ワークフローが空か、形が違う");
+        return Err(t!("ワークフローが空か、形が違う", "the workflow is empty or not in the expected form"));
     }
     Ok(p.clone())
 }
@@ -193,28 +197,37 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     let text = match std::fs::read_to_string(&workflow) {
         Ok(t) => t,
         Err(e) => {
-            eprintln!("kawaribanko: {workflow} を読めない: {e}");
+            eprintln!("{}", t!("kawaribanko: {workflow} を読めない: {e}", "kawaribanko: cannot read {workflow}: {e}"));
             return 1;
         }
     };
-    let prompt =
-        match serde_json::from_str::<Value>(&text).map_err(|_| "JSONとして読めない").and_then(|w| prompt_of(&w))
-        {
-            Ok(p) => p,
-            Err(why) => {
-                eprintln!("kawaribanko: {workflow}: {why}");
-                return 1;
-            }
-        };
+    let prompt = match serde_json::from_str::<Value>(&text)
+        .map_err(|_| t!("JSONとして読めない", "not readable as JSON"))
+        .and_then(|w| prompt_of(&w))
+    {
+        Ok(p) => p,
+        Err(why) => {
+            eprintln!("kawaribanko: {workflow}: {why}");
+            return 1;
+        }
+    };
     let mark = format!("kawaribanko-{}", random_hex(8));
-    println!("kawaribanko: {}:{} に投げる（印 {mark}）", comfy.host, comfy.port);
+    println!(
+        "{}",
+        t!(
+            "kawaribanko: {}:{} に投げる（印 {mark}）",
+            "kawaribanko: sending to {}:{} (mark {mark})",
+            comfy.host,
+            comfy.port
+        )
+    );
     // Listen before sending, so the first steps are not missed.
     let last_step = follow_progress(&comfy, &mark, &prompt);
     let body = json!({ "prompt": prompt, "client_id": mark, "extra_data": { "kawaribanko": mark } });
     let lost = |why: String| {
         // It may have been taken: look for it by its mark until the time is up, never send it
         // again. ComfyUI may still be checking the workflow when the first look comes back empty.
-        eprintln!("kawaribanko: {why}。印で探す");
+        eprintln!("{}", t!("kawaribanko: {why}。印で探す", "kawaribanko: {why}; looking for it by its mark"));
         let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             // Either one is enough to find it.
@@ -230,14 +243,22 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     let id = match comfy.post("/prompt", &body) {
         Ok(v) => match v.get("prompt_id").and_then(Value::as_str) {
             Some(id) => Some(id.to_string()),
-            None => lost(format!("ComfyUIが prompt_id を返さなかった（{v}）")),
+            None => lost(t!("ComfyUIが prompt_id を返さなかった（{v}）", "ComfyUI returned no prompt_id ({v})")),
         },
         Err(Fail::Unreached(e)) => {
-            eprintln!("kawaribanko: {}:{} のComfyUIに届かない（投げていない）: {e}", comfy.host, comfy.port);
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: {}:{} のComfyUIに届かない（投げていない）: {e}",
+                    "kawaribanko: cannot reach ComfyUI at {}:{} (nothing sent): {e}",
+                    comfy.host,
+                    comfy.port
+                )
+            );
             return 1;
         }
         Err(Fail::Refused(code, v)) => {
-            eprintln!("kawaribanko: ComfyUIが断った（{code}）");
+            eprintln!("{}", t!("kawaribanko: ComfyUIが断った（{code}）", "kawaribanko: ComfyUI refused it ({code})"));
             let why = refusal_words(&v);
             if why.is_empty() {
                 eprintln!("  {v}");
@@ -247,10 +268,16 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
             }
             return 1;
         }
-        Err(Fail::Lost(e)) => lost(format!("投げた返事が来なかった（{e}）")),
+        Err(Fail::Lost(e)) => lost(t!("投げた返事が来なかった（{e}）", "no answer to the send ({e})")),
     };
     let Some(id) = id else {
-        eprintln!("kawaribanko: 届いたか分からないので、投げ直さずに終わる（印 {mark}）");
+        eprintln!(
+            "{}",
+            t!(
+                "kawaribanko: 届いたか分からないので、投げ直さずに終わる（印 {mark}）",
+                "kawaribanko: unknown whether it arrived, so it is not sent again (mark {mark})"
+            )
+        );
         return 1;
     };
     println!("kawaribanko: prompt_id {id}");
@@ -259,7 +286,11 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
     // this much to the time its steps leave (the daemon reads it from this log).
     if code == 0 {
         if let Some(t) = *last_step.lock().unwrap_or_else(|e| e.into_inner()) {
-            println!("kawaribanko: 最後のステップのあと {:.1}秒", t.elapsed().as_secs_f64());
+            let after = t.elapsed().as_secs_f64();
+            println!(
+                "{}",
+                t!("kawaribanko: 最後のステップのあと {after:.1}秒", "kawaribanko: after the last step {after:.1}s")
+            );
         }
     }
     code
@@ -282,7 +313,13 @@ fn watch(comfy: &Comfy, id: &str) -> i32 {
             if let Some((ok, files, why)) = finished(h, id) {
                 if !files.is_empty() {
                     // ComfyUI says where a file is only relative to its output or temp folder.
-                    println!("kawaribanko: 書き出したファイル（ComfyUI の output・temp フォルダからの場所）");
+                    println!(
+                        "{}",
+                        t!(
+                            "kawaribanko: 書き出したファイル（ComfyUI の output・temp フォルダからの場所）",
+                            "kawaribanko: files written (relative to ComfyUI's output or temp folder)"
+                        )
+                    );
                 }
                 for f in files {
                     println!("  {f}");
@@ -291,10 +328,10 @@ fn watch(comfy: &Comfy, id: &str) -> i32 {
                     eprintln!("kawaribanko: {w}");
                 }
                 if ok {
-                    println!("kawaribanko: 生成が終わった");
+                    println!("{}", t!("kawaribanko: 生成が終わった", "kawaribanko: the generation finished"));
                     return 0;
                 }
-                eprintln!("kawaribanko: 生成が失敗した");
+                eprintln!("{}", t!("kawaribanko: 生成が失敗した", "kawaribanko: the generation failed"));
                 return 1;
             }
         }
@@ -308,7 +345,13 @@ fn watch(comfy: &Comfy, id: &str) -> i32 {
             Some(_) if history.is_ok() => {
                 missing += 1;
                 if missing >= 5 {
-                    eprintln!("kawaribanko: {id} がキューにも履歴にもない（ComfyUIが立ち上げ直された？）");
+                    eprintln!(
+                        "{}",
+                        t!(
+                            "kawaribanko: {id} がキューにも履歴にもない（ComfyUIが立ち上げ直された？）",
+                            "kawaribanko: {id} is neither in the queue nor in the history (was ComfyUI restarted?)"
+                        )
+                    );
                     return 1;
                 }
             }
@@ -317,7 +360,13 @@ fn watch(comfy: &Comfy, id: &str) -> i32 {
         if seen {
             unseen_since = None;
         } else if unseen_since.get_or_insert_with(Instant::now).elapsed() > Duration::from_secs(120) {
-            eprintln!("kawaribanko: 2分のあいだ {id} の様子が分からないので、見るのをやめる");
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: 2分のあいだ {id} の様子が分からないので、見るのをやめる",
+                    "kawaribanko: nothing known of {id} for 2 minutes; no longer watching it"
+                )
+            );
             return 1;
         }
         std::thread::sleep(Duration::from_millis(700));
@@ -346,20 +395,30 @@ fn stop(comfy: &Comfy, id: &str) {
         if q.pending.iter().any(|p| p == id) {
             let _ = comfy.post("/queue", &json!({ "delete": [id] }));
             if !said {
-                println!("kawaribanko: キューから {id} を外す");
+                println!("{}", t!("kawaribanko: キューから {id} を外す", "kawaribanko: taking {id} out of the queue"));
             }
         } else if q.running.iter().any(|p| p == id) {
             if by_id {
                 let _ = comfy.post("/interrupt", &json!({ "prompt_id": id }));
                 if !said {
-                    println!("kawaribanko: 走っている {id} を止める");
+                    println!(
+                        "{}",
+                        t!("kawaribanko: 走っている {id} を止める", "kawaribanko: interrupting {id}, which is running")
+                    );
                 }
             } else {
                 if !said {
-                    let v =
-                        if version.is_empty() { "版が分からない".to_string() } else { format!("版 {version}") };
+                    let v = if version.is_empty() {
+                        t!("版が分からない", "version unknown")
+                    } else {
+                        t!("版 {version}", "version {version}")
+                    };
                     println!(
-                        "kawaribanko: このComfyUI（{v}）は止める相手を選べず、ほかの生成を止めかねないので、{id} は止めずに終わるまで待つ"
+                        "{}",
+                        t!(
+                            "kawaribanko: このComfyUI（{v}）は止める相手を選べず、ほかの生成を止めかねないので、{id} は止めずに終わるまで待つ",
+                            "kawaribanko: this ComfyUI ({v}) cannot interrupt one prompt alone and might stop others, so {id} is left to finish"
+                        )
                     );
                 }
                 // Seen running: keep waiting as long as it is there.
@@ -367,14 +426,20 @@ fn stop(comfy: &Comfy, id: &str) {
             }
         } else {
             if said {
-                println!("kawaribanko: {id} はキューを出た");
+                println!("{}", t!("kawaribanko: {id} はキューを出た", "kawaribanko: {id} has left the queue"));
             }
             return;
         }
         said = true;
         std::thread::sleep(Duration::from_millis(500));
     }
-    eprintln!("kawaribanko: 30秒たっても {id} がキューに残っている");
+    eprintln!(
+        "{}",
+        t!(
+            "kawaribanko: 30秒たっても {id} がキューに残っている",
+            "kawaribanko: {id} is still in the queue after 30 seconds"
+        )
+    );
 }
 
 /// `kwb-comfy __free --host H --port N`: the release command of a ComfyUI holder.
@@ -415,14 +480,20 @@ fn free_if_alone(comfy: &Comfy) {
     match comfy.queue() {
         Some(q) if q.running.is_empty() && q.pending.is_empty() => {}
         Some(_) => {
-            println!("kawaribanko: ほかの生成が走っているか待っているので、/free はしない");
+            println!(
+                "{}",
+                t!(
+                    "kawaribanko: ほかの生成が走っているか待っているので、/free はしない",
+                    "kawaribanko: other generations run or wait there, so no /free"
+                )
+            );
             return;
         }
         None => return,
     }
     let before = vram_used();
     if comfy.post("/free", &json!({ "unload_models": true, "free_memory": true })).is_err() {
-        eprintln!("kawaribanko: /free が通らなかった");
+        eprintln!("{}", t!("kawaribanko: /free が通らなかった", "kawaribanko: /free did not go through"));
         return;
     }
     let Some(before) = before else { return };
@@ -433,7 +504,13 @@ fn free_if_alone(comfy: &Comfy) {
     while Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(500));
         if comfy.queue().is_some_and(|q| !q.running.is_empty() || !q.pending.is_empty()) {
-            println!("kawaribanko: /free のあとにほかの生成が来た。モデルはその生成が終わってから下ろされる");
+            println!(
+                "{}",
+                t!(
+                    "kawaribanko: /free のあとにほかの生成が来た。モデルはその生成が終わってから下ろされる",
+                    "kawaribanko: another generation came in after /free; the models are unloaded once it ends"
+                )
+            );
             return;
         }
         let Some(now) = vram_used() else { continue };
@@ -450,10 +527,22 @@ fn free_if_alone(comfy: &Comfy) {
         last = last.min(now);
     }
     if last < before - 256 {
-        println!("kawaribanko: モデルを下ろした（VRAM {before} → {last} MiB）");
+        println!(
+            "{}",
+            t!(
+                "kawaribanko: モデルを下ろした（VRAM {before} → {last} MiB）",
+                "kawaribanko: models unloaded (VRAM {before} → {last} MiB)"
+            )
+        );
     } else {
         // The reading is the whole card's: what it holds need not be this ComfyUI's.
-        println!("kawaribanko: このComfyUIから下ろすものはなかった（カード全体の VRAM は {before} MiB）");
+        println!(
+            "{}",
+            t!(
+                "kawaribanko: このComfyUIから下ろすものはなかった（カード全体の VRAM は {before} MiB）",
+                "kawaribanko: nothing to unload from this ComfyUI (the whole card's VRAM is {before} MiB)"
+            )
+        );
     }
 }
 
@@ -487,8 +576,15 @@ impl Steps {
             }
             Some(_) => None,
         };
-        let left = left.map(|l| format!("、残り約{}秒", l.round() as u64)).unwrap_or_default();
-        Some(format!("kawaribanko: 進み {value}/{max}（{name}）{left}"))
+        // The daemon reads this line for the time left (both languages).
+        let left = left.map(|l| l.round() as u64);
+        Some(match left {
+            Some(l) => t!(
+                "kawaribanko: 進み {value}/{max}（{name}）、残り約{l}秒",
+                "kawaribanko: progress {value}/{max} ({name}), about {l}s left"
+            ),
+            None => t!("kawaribanko: 進み {value}/{max}（{name}）", "kawaribanko: progress {value}/{max} ({name})"),
+        })
     }
 }
 
@@ -554,13 +650,25 @@ mod tests {
     fn steps_time_the_rest_from_the_second_step() {
         let t = Instant::now();
         let mut s = Steps::default();
-        assert_eq!(s.see("64", "KSampler", 1, 8, t).as_deref(), Some("kawaribanko: 進み 1/8（KSampler）"));
+        assert_eq!(
+            s.see("64", "KSampler", 1, 8, t),
+            Some(t!("kawaribanko: 進み 1/8（KSampler）", "kawaribanko: progress 1/8 (KSampler)"))
+        );
         assert_eq!(s.see("64", "KSampler", 1, 8, t), None);
         let at = t + Duration::from_secs(2);
-        assert_eq!(s.see("64", "KSampler", 3, 8, at).as_deref(), Some("kawaribanko: 進み 3/8（KSampler）、残り約5秒"));
+        assert_eq!(
+            s.see("64", "KSampler", 3, 8, at),
+            Some(t!(
+                "kawaribanko: 進み 3/8（KSampler）、残り約5秒",
+                "kawaribanko: progress 3/8 (KSampler), about 5s left"
+            ))
+        );
         // Another node starts over; one-step nodes say nothing.
         assert_eq!(s.see("9", "VAEDecode", 1, 1, at), None);
-        assert_eq!(s.see("70", "Upscale", 2, 4, at).as_deref(), Some("kawaribanko: 進み 2/4（Upscale）"));
+        assert_eq!(
+            s.see("70", "Upscale", 2, 4, at),
+            Some(t!("kawaribanko: 進み 2/4（Upscale）", "kawaribanko: progress 2/4 (Upscale)"))
+        );
     }
 
     #[test]

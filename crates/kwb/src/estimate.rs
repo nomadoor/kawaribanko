@@ -72,13 +72,18 @@ pub fn remaining(expected: Option<f64>, elapsed: f64, durations: &[f64]) -> Opti
     }
 }
 
-/// The time left that a job last wrote in its log, as `kawaribanko: 進み 3/8（…）、残り約5秒`
-/// (`kwb comfy` does, from ComfyUI's steps). None when its last progress line has no time left.
-/// Returns that line too, so a reader can tell a new line from the same one read again.
+/// The time left that a job last wrote in its log, as `kawaribanko: progress 3/8 (…), about 5s
+/// left` (or the Japanese `kawaribanko: 進み 3/8（…）、残り約5秒`). Any job may write it; `kwb comfy`
+/// does, from ComfyUI's steps. None when its last progress line has no time left. Returns that
+/// line too, so a reader can tell a new line from the same one read again.
 pub fn written_left(tail: &str) -> Option<(String, f64)> {
-    let line = tail.lines().rev().find(|l| l.starts_with("kawaribanko: 進み "))?;
-    let rest = line.split("、残り約").nth(1)?;
-    Some((line.to_string(), rest.strip_suffix("秒")?.parse::<f64>().ok()?))
+    let line =
+        tail.lines().rev().find(|l| l.starts_with("kawaribanko: progress ") || l.starts_with("kawaribanko: 進み "))?;
+    let left = match line.split_once(", about ") {
+        Some((_, rest)) => rest.strip_suffix("s left")?,
+        None => line.split("、残り約").nth(1)?.strip_suffix("秒")?,
+    };
+    Some((line.to_string(), left.parse::<f64>().ok()?))
 }
 
 /// How far a job is, as the last progress its log shows: the last line with a percentage
@@ -140,10 +145,16 @@ impl Pace {
 }
 
 /// How long a finished run went on after its last step, as its log says
-/// (`kawaribanko: 最後のステップのあと 6.1秒`).
+/// (`kawaribanko: after the last step 6.1s`, or `kawaribanko: 最後のステップのあと 6.1秒`).
 pub fn written_after_steps(log: &str) -> Option<f64> {
-    let line = log.lines().rev().find(|l| l.starts_with("kawaribanko: 最後のステップのあと "))?;
-    line.trim_start_matches("kawaribanko: 最後のステップのあと ").strip_suffix("秒")?.parse::<f64>().ok()
+    const EN: &str = "kawaribanko: after the last step ";
+    const JA: &str = "kawaribanko: 最後のステップのあと ";
+    let line = log.lines().rev().find(|l| l.starts_with(EN) || l.starts_with(JA))?;
+    let value = match line.strip_prefix(EN) {
+        Some(v) => v.strip_suffix('s')?,
+        None => line.strip_prefix(JA)?.strip_suffix("秒")?,
+    };
+    value.parse::<f64>().ok()
 }
 
 #[cfg(test)]
@@ -153,6 +164,7 @@ mod tests {
     #[test]
     fn a_finished_log_tells_the_time_after_the_steps() {
         assert_eq!(written_after_steps("x\nkawaribanko: 最後のステップのあと 6.1秒\n"), Some(6.1));
+        assert_eq!(written_after_steps("x\nkawaribanko: after the last step 2.5s\n"), Some(2.5));
         assert_eq!(written_after_steps("kawaribanko: 生成が終わった\n"), None);
     }
 
@@ -161,6 +173,9 @@ mod tests {
         let log = "kawaribanko: 進み 2/8（KSampler）、残り約9秒\nkawaribanko: 進み 3/8（KSampler）、残り約5秒\nother\n";
         assert_eq!(written_left(log).map(|(_, l)| l), Some(5.0));
         assert_eq!(written_left("kawaribanko: 進み 1/4（Upscale）\n"), None);
+        let en = "kawaribanko: progress 3/8 (KSampler), about 5s left\n";
+        assert_eq!(written_left(en).map(|(_, s)| s), Some(5.0));
+        assert_eq!(written_left("kawaribanko: progress 1/4 (Upscale)\n"), None);
         assert_eq!(written_left("nothing\n"), None);
     }
 

@@ -12,6 +12,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod lang;
 mod news;
 mod ontop;
 mod pop;
@@ -33,6 +34,8 @@ use tauri::menu::{Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager, PhysicalSize, State, WebviewWindow, Wry};
 use tauri_plugin_autostart::ManagerExt;
+
+use lang::tr;
 
 /// The line to the running feed, and the last thing it said (for a page that loads late).
 #[derive(Default)]
@@ -114,7 +117,7 @@ static NEWS: Mutex<Option<news::News>> = Mutex::new(None);
 fn notify_if_stuck(app: &AppHandle, line: &str) {
     let Ok(v) = serde_json::from_str::<serde_json::Value>(line) else { return };
     let Some(st) = v.get("status") else { return };
-    let told = lock(&NEWS).get_or_insert_with(news::News::default).see(st);
+    let told = lock(&NEWS).get_or_insert_with(news::News::default).see(st, lang::ja());
     for (title, body) in told {
         toast(app, &title, &body);
     }
@@ -202,7 +205,15 @@ fn feed_once(app: &AppHandle) -> bool {
     let mut child = match feed_command().spawn() {
         Ok(c) => c,
         Err(e) => {
-            tell_error(app, format!("{} を起動できません: {e}", feed_words()[0]));
+            let what = &feed_words()[0];
+            tell_error(
+                app,
+                if lang::ja() {
+                    format!("{what} を起動できません: {e}")
+                } else {
+                    format!("Can't start {what}: {e}")
+                },
+            );
             return false;
         }
     };
@@ -252,7 +263,10 @@ fn feed_once(app: &AppHandle) -> bool {
                 }
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let _ = child.kill();
-                    tell_error(app, "窓口から応答がないので再接続します".into());
+                    tell_error(
+                        app,
+                        tr("窓口から応答がないので再接続します", "No answer from the queue; reconnecting").into(),
+                    );
                     got_error = true;
                     break;
                 }
@@ -265,7 +279,14 @@ fn feed_once(app: &AppHandle) -> bool {
     if !got_error {
         // Say why if the feed could not (kwb missing, WSL stopped); else that the line broke.
         let why = lock(&said).clone();
-        tell_error(app, if why.is_empty() { "窓口との接続が切れました".into() } else { why });
+        tell_error(
+            app,
+            if why.is_empty() {
+                tr("窓口との接続が切れました", "Lost the connection to the queue").into()
+            } else {
+                why
+            },
+        );
     }
     got_status
 }
@@ -301,27 +322,35 @@ type Shown = (Mood, String, bool, Option<String>);
 fn mood_of(line: &str) -> Shown {
     let v: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
     if let Some(e) = v.get("error").and_then(|e| e.as_str()) {
-        return (Mood::Off, format!("未接続: {e}"), false, None);
+        return (Mood::Off, format!("{}: {e}", tr("未接続", "Not connected")), false, None);
     }
-    let Some(st) = v.get("status") else { return (Mood::Off, "接続中…".into(), false, None) };
+    let Some(st) = v.get("status") else { return (Mood::Off, tr("接続中…", "Connecting…").into(), false, None) };
     let count = |k: &str| st.get(k).and_then(|a| a.as_array()).map_or(0, |a| a.len());
     let (run, wait) = (count("running"), count("queue"));
     let hold = st.get("hold").and_then(|h| h.as_bool()).unwrap_or(false);
     let ready = st.get("ready").and_then(|h| h.as_bool()).unwrap_or(true);
     let gpu = st.pointer("/gpu/state").and_then(|g| g.as_str()).unwrap_or("");
-    let counts = format!("実行中 {run}・待ち {wait}");
+    let counts =
+        if lang::ja() { format!("実行中 {run}・待ち {wait}") } else { format!("{run} running, {wait} waiting") };
     let (mood, words) = if hold {
-        (Mood::Paused, format!("一時停止中（{counts}）"))
+        (Mood::Paused, if lang::ja() { format!("一時停止中（{counts}）") } else { format!("Paused ({counts})") })
     } else if run > 0 {
         (Mood::Run, counts)
     } else if !ready {
-        (Mood::Idle, "記録を照合中…".into())
+        (Mood::Idle, tr("記録を照合中…", "Checking records…").into())
     } else if gpu == "outside" {
-        (Mood::Outside, format!("窓口の外でGPU使用中（待ち {wait}）"))
+        (
+            Mood::Outside,
+            if lang::ja() {
+                format!("窓口の外でGPU使用中（待ち {wait}）")
+            } else {
+                format!("In use outside the queue ({wait} waiting)")
+            },
+        )
     } else if wait > 0 {
         (Mood::Wait, counts)
     } else {
-        (Mood::Idle, "空き".into())
+        (Mood::Idle, tr("空き", "Free").into())
     };
     let free_in = st.get("running").and_then(|r| r.as_array()).and_then(|runs| {
         // The GPU is free when the last running job ends; unknown if any one is.
@@ -500,7 +529,7 @@ fn show_in_tray(app: &AppHandle, line: &str) {
     if let Some(icon) = app.tray_by_id("main") {
         let _ = icon.set_tooltip(Some(format!("kawaribanko — {words}")));
     }
-    let _ = tray.pause.set_text(if hold { "再開" } else { "一時停止" });
+    let _ = tray.pause.set_text(if hold { tr("再開", "Resume") } else { tr("一時停止", "Pause") });
     let _ = tray.pause.set_enabled(mood != Mood::Off);
     *shown = Some(now);
 }
@@ -537,21 +566,21 @@ fn pause_from_tray(app: &AppHandle) {
 }
 
 fn make_tray(app: &tauri::App) -> tauri::Result<()> {
-    let show = MenuItem::with_id(app, "show", "表示", true, None::<&str>)?;
-    let pause = MenuItem::with_id(app, "pause", "一時停止", false, None::<&str>)?;
-    let quit = MenuItem::with_id(app, "quit", "終了", true, None::<&str>)?;
+    let show = MenuItem::with_id(app, "show", tr("表示", "Show"), true, None::<&str>)?;
+    let pause = MenuItem::with_id(app, "pause", tr("一時停止", "Pause"), false, None::<&str>)?;
+    let quit = MenuItem::with_id(app, "quit", tr("終了", "Quit"), true, None::<&str>)?;
     let sep = PredefinedMenuItem::separator(app)?;
     let menu = Menu::with_items(app, &[&show, &pause, &sep, &quit])?;
     TrayIconBuilder::with_id("main")
         .icon(icon_of(Mood::Off, None))
-        .tooltip("kawaribanko — 接続中…")
+        .tooltip(format!("kawaribanko — {}", tr("接続中…", "Connecting…")))
         .menu(&menu)
         .show_menu_on_left_click(false)
         .on_menu_event(|app, ev| match ev.id().as_ref() {
             "show" => show_window(app),
             "pause" => pause_from_tray(app),
             "quit" => {
-                record::write("トレイの「終了」が押された");
+                record::write(tr("トレイの「終了」が押された", "Quit chosen from the tray"));
                 app.exit(0)
             }
             _ => {}
@@ -622,10 +651,10 @@ fn send(
         _ => return Err("unknown op".into()),
     };
     let guard = lock(&feed.orders);
-    let tx = guard.as_ref().ok_or("窓口に接続していません")?;
+    let tx = guard.as_ref().ok_or(tr("窓口に接続していません", "Not connected to the queue"))?;
     tx.try_send(line.to_string()).map_err(|e| match e {
-        TrySendError::Full(_) => "窓口が混み合っています".to_string(),
-        TrySendError::Disconnected(_) => "窓口に接続していません".to_string(),
+        TrySendError::Full(_) => tr("窓口が混み合っています", "The queue is busy").to_string(),
+        TrySendError::Disconnected(_) => tr("窓口に接続していません", "Not connected to the queue").to_string(),
     })
 }
 
@@ -696,6 +725,12 @@ fn ready(window: WebviewWindow) {
     pop::ready(&window);
 }
 
+/// The page's language, "ja" or "en", the same as the tray's.
+#[tauri::command]
+fn language() -> &'static str {
+    lang::code()
+}
+
 /// The taskbar's side the page keeps clear, and whether the card floats (its close button
 /// shows): for a page loaded again, which missed the events that set them.
 #[tauri::command]
@@ -750,6 +785,7 @@ fn main() {
             autostart,
             stuck,
             shape,
+            language,
             placement,
             set_placement,
             ready,
@@ -818,7 +854,7 @@ fn main() {
                 // object above is for the ends that skip this (a crash, a kill).
                 *lock(&app.state::<Feed>().orders) = None;
                 std::thread::sleep(Duration::from_millis(300));
-                record::ended_by("窓が閉じた");
+                record::ended_by(tr("窓が閉じた", "the window closed"));
             }
         });
 }

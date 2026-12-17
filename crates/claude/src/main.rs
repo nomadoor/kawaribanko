@@ -9,6 +9,8 @@
 mod hook;
 mod line;
 
+use kawaribanko_client::t;
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let code = match args.get(1).map(String::as_str) {
@@ -31,10 +33,16 @@ fn rules() -> i32 {
     let (rules, broken) = hook::Rules::load();
     println!("# {}", hook::Rules::path().display());
     if let Some(why) = &broken {
-        println!("# 読めなかったので、付属の決まりだけを使っている: {why}");
+        println!(
+            "{}",
+            t!(
+                "# 読めなかったので、付属の決まりだけを使っている: {why}",
+                "# unreadable, so only the rules that come with it apply: {why}"
+            )
+        );
     }
     for r in &rules.0 {
-        println!("{}\t{}", r.what, r.programs.join(" "));
+        println!("{}\t{}", r.words(), r.programs.join(" "));
     }
     i32::from(broken.is_some())
 }

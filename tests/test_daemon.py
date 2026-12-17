@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KWB = os.environ.get("KWB") or str(ROOT / "target" / "debug" / "kwb")
+# The messages these tests look for are the Japanese ones; EnglishTest checks the English.
+os.environ["KAWARIBANKO_LANG"] = "ja"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -1478,6 +1480,28 @@ class HookTest(unittest.TestCase):
         self.assertEqual(out.returncode, 1)
         self.assertIn("hook.toml", out.stdout)
         self.assertIn("blender", out.stdout)
+
+
+class EnglishTest(unittest.TestCase):
+    """Outside a Japanese locale, kwb speaks English, in the CLI and in the job's log."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+
+    def kwb(self, *args):
+        env = dict(self.d.env(), KAWARIBANKO_LANG="en")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=15)
+
+    def test_the_cli_and_the_log_speak_english(self):
+        self.assertIn("Wait for the turn", self.kwb("--help").stdout)
+        self.kwb("holder", "models", "--", "true")
+        out = self.kwb("run", "--", "echo", "hi")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("queued #1", out.stderr)
+        log = Path(self.d.job(1)["log"]).read_text()
+        self.assertIn("letting go models", log)
+        self.assertIn("#1 succeeded, exit code 0", self.kwb("show", "1").stdout)
 
 
 class IntegrationTest(unittest.TestCase):

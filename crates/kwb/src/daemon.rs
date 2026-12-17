@@ -14,6 +14,7 @@
 //! carry the secret from `<home>/token`, which only the owner can read, and must not come from a
 //! browser.
 
+use kawaribanko_client::t;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -664,11 +665,10 @@ impl Core {
             return Ok(());
         }
         let left: Vec<String> = pids.into_iter().map(describe_process).collect();
-        let mut why = format!(
-            "コマンドは終わり、GPUもCPUも{}静かだったので、残った{}個のプロセスを置いて順番を返した: {}",
-            crate::cli::human(Some(self.cfg.left_quiet)),
-            left.len(),
-            left.join(" / ")
+        let (quiet, n, list) = (crate::cli::human(Some(self.cfg.left_quiet)), left.len(), left.join(" / "));
+        let mut why = t!(
+            "コマンドは終わり、GPUもCPUも{quiet}静かだったので、残った{n}個のプロセスを置いて順番を返した: {list}",
+            "the command ended and GPU and CPU stayed quiet for {quiet}, so the {n} processes it left were left running and the turn went on: {list}"
         );
         if let Some((cut, _)) = why.char_indices().nth(600) {
             why.truncate(cut);
@@ -805,6 +805,10 @@ impl Core {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
+        // A job queued with no language of its own (over HTTP) speaks the daemon's in its log.
+        if !env.iter().any(|(k, _)| ["KAWARIBANKO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"].contains(&k.as_str())) {
+            command.env("KAWARIBANKO_LANG", if kawaribanko_client::ja() { "ja" } else { "en" });
+        }
         // SAFETY: setsid and umask are async-signal-safe.
         unsafe {
             command.pre_exec(move || {
@@ -871,7 +875,9 @@ impl Core {
                 _ if job.state == "serving" && told => ("done", None),
                 _ if told => ("cancelled", None),
                 // Whatever its command returned, a server that never came up did not do its work.
-                _ if job.serve.is_some() && job.state != "serving" => ("failed", Some("準備ができる前に終わった")),
+                _ if job.serve.is_some() && job.state != "serving" => {
+                    ("failed", Some(t!("準備ができる前に終わった", "ended before it was ready")))
+                }
                 Some(0) => ("done", None),
                 Some(_) => ("failed", None),
                 None => ("lost", None), // the supervisor itself was killed: result unknown
@@ -1017,7 +1023,11 @@ impl Core {
         }
         self.store.tx(|s| {
             for (id, dep, dep_state) in &rows {
-                let reason = format!("先に終わるはずの #{dep} が {}", state_words(dep_state));
+                let reason = t!(
+                    "先に終わるはずの #{dep} が {}",
+                    "#{dep}, which had to end first, {}",
+                    state_words(dep_state, kawaribanko_client::ja())
+                );
                 s.exec(
                     "UPDATE jobs SET state='cancelled', ended_at=?, reason=?, env='{}' WHERE id=?",
                     params![now, reason, id],
@@ -1332,17 +1342,18 @@ impl Core {
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is
         // next_to_start in order.rs, which this does not replay.
-        let mut why: Option<String> = ahead.is_none().then(|| "走っている作業の残りが分からない".into());
+        let mut why: Option<String> =
+            ahead.is_none().then(|| t!("走っている作業の残りが分からない", "the running job's time left is unknown"));
         let hold = self.store.hold()?;
         if hold {
             ahead = None;
-            why = Some("本人が止めている".into());
+            why = Some(t!("本人が止めている", "paused by the owner"));
         } else if self.detector.state != GpuState::Free {
             ahead = None;
             why = Some(if self.detector.state == GpuState::Outside {
-                "窓口の外でGPUが使われている".into()
+                t!("窓口の外でGPUが使われている", "the GPU is in use outside the queue")
             } else {
-                "GPUを測れない".into()
+                t!("GPUを測れない", "the GPU cannot be read")
             });
         }
         let (ids, rows, estimates) = self.ordered(now)?;
@@ -1354,7 +1365,10 @@ impl Core {
             if let Some(after) = job.after.filter(|a| !done_ok.contains(a)) {
                 if ahead.is_some() {
                     ahead = None;
-                    why = Some(format!("#{after} を待つ作業があり、順番が前後する"));
+                    why = Some(t!(
+                        "#{after} を待つ作業があり、順番が前後する",
+                        "a job waits for #{after}, so the order may shift"
+                    ));
                 }
             }
             let e = estimates[&i].clone();
@@ -1370,7 +1384,7 @@ impl Core {
                 match seconds {
                     Some(s) if (a + s).is_finite() => ahead = Some(a + s),
                     _ => {
-                        why = Some(format!("#{i} の見込みがない"));
+                        why = Some(t!("#{i} の見込みがない", "#{i} has no estimate"));
                         ahead = None;
                     }
                 }

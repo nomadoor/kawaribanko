@@ -3,6 +3,7 @@
 //! up quickly, because a slow status line holds the next one back.
 
 use kawaribanko_client::proto::Status;
+use kawaribanko_client::t;
 
 fn label_of(label: Option<&str>, cmd: &[String]) -> String {
     let name = label.map(str::to_string).unwrap_or_else(|| cmd.join(" "));
@@ -15,9 +16,10 @@ fn label_of(label: Option<&str>, cmd: &[String]) -> String {
 }
 
 pub fn line_of(s: &Status) -> String {
-    let wait = if s.queue.is_empty() { String::new() } else { format!(" · 待ち{}", s.queue.len()) };
+    let n = s.queue.len();
+    let wait = if n == 0 { String::new() } else { t!(" · 待ち{n}", " · {n} waiting") };
     if s.hold {
-        return format!("GPU 一時停止中{wait}");
+        return t!("GPU 一時停止中{wait}", "GPU paused{wait}");
     }
     // The job that ends soonest says how long until the GPU frees up.
     let soonest = s
@@ -25,15 +27,17 @@ pub fn line_of(s: &Status) -> String {
         .iter()
         .min_by(|a, b| a.remaining.unwrap_or(f64::INFINITY).total_cmp(&b.remaining.unwrap_or(f64::INFINITY)));
     if let Some(r) = soonest {
-        let more = if s.running.len() > 1 { format!(" ほか{}", s.running.len() - 1) } else { String::new() };
-        let left = r.remaining.map(|l| format!(" · 残り{}", kawaribanko_client::human(Some(l)))).unwrap_or_default();
+        let others = s.running.len().saturating_sub(1);
+        let more = if others > 0 { t!(" ほか{others}", " +{others}") } else { String::new() };
+        let left = r.remaining.map(|l| kawaribanko_client::human(Some(l)));
+        let left = left.map(|l| t!(" · 残り{l}", " · {l} left")).unwrap_or_default();
         return format!("GPU {}{more}{left}{wait}", label_of(r.job.label.as_deref(), &r.job.cmd));
     }
     let state = serde_json::to_value(s.gpu.state).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default();
     match state.as_str() {
-        "outside" => format!("GPU 窓口の外で使用中{wait}"),
-        _ if !wait.is_empty() => format!("GPU 待ち{}", s.queue.len()),
-        _ => "GPU 空き".to_string(),
+        "outside" => t!("GPU 窓口の外で使用中{wait}", "GPU in use outside the queue{wait}"),
+        _ if n > 0 => t!("GPU 待ち{n}", "GPU {n} waiting"),
+        _ => t!("GPU 空き", "GPU free"),
     }
 }
 
@@ -88,20 +92,26 @@ mod tests {
     #[test]
     fn says_what_runs_and_when_it_frees() {
         let s = status(json!({"running": [{"label": "ComfyUI krea2", "remaining": 200.0}], "queue": [{}, {}]}));
-        assert_eq!(line_of(&s), "GPU ComfyUI krea2 · 残り3分 · 待ち2");
+        assert_eq!(line_of(&s), t!("GPU ComfyUI krea2 · 残り3分 · 待ち2", "GPU ComfyUI krea2 · 3m left · 2 waiting"));
         let s = status(json!({"running": [{"label": "a", "remaining": 500.0}, {"label": "b", "remaining": 30.0}]}));
-        assert_eq!(line_of(&s), "GPU b ほか1 · 残り30秒");
+        assert_eq!(line_of(&s), t!("GPU b ほか1 · 残り30秒", "GPU b +1 · 30s left"));
         let s = status(json!({"running": [{"label": "まだ見込みのない、とても長い名前のレンダリング作業"}]}));
         assert_eq!(line_of(&s), "GPU まだ見込みのない、とても長い名前のレンダリング作…");
     }
 
     #[test]
     fn says_why_nothing_runs() {
-        assert_eq!(line_of(&status(json!({}))), "GPU 空き");
-        assert_eq!(line_of(&status(json!({"hold": true, "queue": [{}]}))), "GPU 一時停止中 · 待ち1");
+        assert_eq!(line_of(&status(json!({}))), t!("GPU 空き", "GPU free"));
+        assert_eq!(
+            line_of(&status(json!({"hold": true, "queue": [{}]}))),
+            t!("GPU 一時停止中 · 待ち1", "GPU paused · 1 waiting")
+        );
         let outside =
             json!({"gpu": {"state": "outside", "util": 90, "mem_used": null, "mem_total": null}, "queue": [{}]});
-        assert_eq!(line_of(&status(outside)), "GPU 窓口の外で使用中 · 待ち1");
-        assert_eq!(line_of(&status(json!({"queue": [{}]}))), "GPU 待ち1");
+        assert_eq!(
+            line_of(&status(outside)),
+            t!("GPU 窓口の外で使用中 · 待ち1", "GPU in use outside the queue · 1 waiting")
+        );
+        assert_eq!(line_of(&status(json!({"queue": [{}]}))), t!("GPU 待ち1", "GPU 1 waiting"));
     }
 }

@@ -6,6 +6,7 @@
 //! be the thing that stops an agent's work. It also passes everything while no window is open
 //! (no daemon answering), so a stopped window gets in nobody's way.
 
+use kawaribanko_client::t;
 use std::io::Read;
 
 use serde::Deserialize;
@@ -45,12 +46,18 @@ fn window_open() -> bool {
 fn reason(what: &str) -> String {
     // Inside WSL, Windows programs (blender.exe) take Windows paths.
     let wsl = std::path::Path::new("/dev/dxg").exists() || std::env::var_os("WSL_DISTRO_NAME").is_some();
-    let paths =
-        if wsl { "Windowsのプログラムに渡すパスは `wslpath -w` で直してください。" } else { "" };
-    format!(
+    let paths = match (wsl, kawaribanko_client::ja()) {
+        (false, _) => "",
+        (true, true) => "Windowsのプログラムに渡すパスは `wslpath -w` で直してください。",
+        (true, false) => "Paths given to Windows programs need `wslpath -w`. ",
+    };
+    t!(
         "{what} はGPUを使う作業です。GPUは順番待ちの窓口を通して使ってください: \
          `kwb run --label '何の作業か' -- <いまのコマンド>`（ComfyUIへの生成は `kwb comfy WORKFLOW.json --port N`）。\
-         {paths}順番を待たずに走らせたいときは、持ち主に聞いてください"
+         {paths}順番を待たずに走らせたいときは、持ち主に聞いてください",
+        "{what} uses the GPU. Send it through the GPU queue: \
+         `kwb run --label 'what it is' -- <this command>` (a ComfyUI generation: `kwb comfy WORKFLOW.json --port N`). \
+         {paths}To run it without waiting, ask the owner"
     )
 }
 
@@ -203,6 +210,8 @@ pub const DEFAULT_RULES: &str = include_str!("../rules.toml");
 pub struct Rule {
     /// What the refusal calls it ("Blender rendering").
     pub what: String,
+    /// The same in Japanese, said instead when people are spoken to in Japanese.
+    pub what_ja: Option<String>,
     /// Program names, without folder or `.exe`. `python` stands for python3, python3.11, py.
     pub programs: Vec<String>,
     /// Any of these arguments, exactly (before a `--`).
@@ -271,6 +280,15 @@ fn parse(text: &str) -> Result<RuleFile, String> {
     toml::from_str(text).map_err(|e| e.to_string())
 }
 
+impl Rule {
+    pub fn words(&self) -> String {
+        match &self.what_ja {
+            Some(ja) if kawaribanko_client::ja() => ja.clone(),
+            _ => self.what.clone(),
+        }
+    }
+}
+
 /// `*` matches any run of characters; everything else matches itself, case ignored.
 fn glob(pattern: &str, text: &str) -> bool {
     let (p, t) = (pattern.to_ascii_lowercase(), text.to_ascii_lowercase());
@@ -336,7 +354,7 @@ fn judge(words: &[String], rules: &Rules) -> Option<String> {
         name = "python".into();
     }
     let target = (name == "python").then(|| python_target(args));
-    rules.0.iter().find(|r| matches(r, &name, args, own, target.as_ref())).map(|r| r.what.clone())
+    rules.0.iter().find(|r| matches(r, &name, args, own, target.as_ref())).map(Rule::words)
 }
 
 fn matches(r: &Rule, name: &str, args: &[String], own: &[String], target: Option<&PyTarget>) -> bool {
