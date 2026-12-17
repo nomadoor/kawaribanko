@@ -422,16 +422,19 @@ if (typeof document !== 'undefined') {
       .catch(() => { b.transition = 'none'; b.opacity = ''; slide('', 'none') })
   });
   // The window reaches over the gap to the taskbar; the gap stays clear on that side.
-  T.event.listen('pad', ev => {
+  const pad = side => {
     const b = document.body.style; b.padding = '';
-    if (ev.payload) b['padding' + ev.payload[0].toUpperCase() + ev.payload.slice(1)] = '12px'
-  });
+    if (side) b['padding' + side[0].toUpperCase() + side.slice(1)] = '12px'
+  };
+  T.event.listen('pad', ev => pad(ev.payload));
   T.event.listen('unpop', ev => {
     if (ev.payload) slide(away[ev.payload], 'transform 167ms cubic-bezier(.7,0,1,.5)');
     else { document.body.style.transition = 'opacity 150ms'; document.body.style.opacity = '0' } // floating: it fades
   });
   T.event.listen('float', ev => { $('shut').hidden = !ev.payload });
   T.core.invoke('stuck').then(stick).catch(() => {});
+  // Loaded again after its renderer died (see revive.rs): the gap and the close button as they are.
+  T.core.invoke('shape').then(s => { pad(s.pad); $('shut').hidden = !s.float }).catch(() => {});
   T.event.listen('pc', ev => { pc = ev.payload; if (!dragging) drawPerf() });
   T.core.invoke('last').then(line => { if (line && !status && !error) hear(line) }).catch(() => {});
 

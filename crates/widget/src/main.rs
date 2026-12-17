@@ -696,6 +696,13 @@ fn ready(window: WebviewWindow) {
     pop::ready(&window);
 }
 
+/// The taskbar's side the page keeps clear, and whether the card floats (its close button
+/// shows): for a page loaded again, which missed the events that set them.
+#[tauri::command]
+fn shape() -> serde_json::Value {
+    json!({ "pad": pop::padding().map(|p| p.0), "float": pop::floating() })
+}
+
 /// The edges of the screen the window is stuck to, so the page squares its corners there.
 #[tauri::command]
 fn stuck() -> snap::Stuck {
@@ -742,6 +749,7 @@ fn main() {
             fit,
             autostart,
             stuck,
+            shape,
             placement,
             set_placement,
             ready,

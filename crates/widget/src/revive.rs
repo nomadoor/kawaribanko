@@ -1,8 +1,10 @@
 //! The page lives in WebView2's own processes. When the one that draws it dies (out of memory,
 //! killed, stuck), WebView2 shows its error page ("このページには問題があります") in the window
 //! and nothing redraws it: the widget looks broken until it is restarted. WebView2 says when one
-//! of its processes failed; the page is loaded again, or the whole widget restarted when the
-//! browser process itself is gone.
+//! of its processes failed; when the one drawing the page has exited, the page is loaded again.
+//! A renderer only slow to answer is left alone (it is raised again and again while it swaps), and
+//! a dead browser process is only written down: restarting from here would take the new widget
+//! down with this one's job object.
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -12,7 +14,6 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
     COREWEBVIEW2_PROCESS_FAILED_KIND, COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
     COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
-    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
 };
 use webview2_com::ProcessFailedEventHandler;
 
@@ -24,16 +25,15 @@ const SPACING: Duration = Duration::from_secs(10);
 #[derive(Debug, PartialEq)]
 enum Fix {
     Reload,
-    Restart,
+    Note,
     Nothing,
 }
 
 fn fix_for(kind: COREWEBVIEW2_PROCESS_FAILED_KIND) -> Fix {
     match kind {
-        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => Fix::Restart,
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED => Fix::Note,
         COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
-        | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
-        | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE => Fix::Reload,
+        | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED => Fix::Reload,
         // The GPU process and the helpers come back by themselves; the page goes on.
         _ => Fix::Nothing,
     }
@@ -71,13 +71,16 @@ pub fn watch(window: &WebviewWindow) {
 fn act(app: &AppHandle, fix: Fix, kind: i32) {
     match fix {
         Fix::Nothing => {}
-        Fix::Restart => {
-            crate::record::write(&format!("WebView2 が落ちた（種類 {kind}）。窓を起こし直す"));
-            app.restart();
+        Fix::Note => {
+            crate::record::write(&format!("WebView2 が落ちた（種類 {kind}）。窓は起こし直すまで描けない"));
         }
         Fix::Reload => {
             let wait = {
                 let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+                // One already waiting covers this one too.
+                if last.is_some_and(|t| t > Instant::now()) {
+                    return;
+                }
                 let wait = last.map(|t| SPACING.saturating_sub(t.elapsed())).unwrap_or_default();
                 *last = Some(Instant::now() + wait);
                 wait
@@ -101,10 +104,9 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_dead_page_is_reloaded_and_a_dead_browser_restarts_the_widget() {
+    fn a_dead_page_is_reloaded_and_nothing_else_is() {
         assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED), Fix::Reload);
-        assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE), Fix::Reload);
-        assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED), Fix::Restart);
+        assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED), Fix::Note);
         assert_eq!(fix_for(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED), Fix::Nothing);
     }
 }
