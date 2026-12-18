@@ -1,6 +1,6 @@
 //! How a program talks to the kawaribanko daemon: where its state folder and socket are, the
 //! owner's secret, and one HTTP request over the socket. `kwb` itself and the integrations
-//! (`kwb-comfy`, `kwb-claude`) use this, so they reach the daemon only through its public doors.
+//! (`kwb-comfy`, `kwb-agents`) use this, so they reach the daemon only through its public doors.
 
 use std::fs::OpenOptions;
 use std::io::{Read, Write};

@@ -144,13 +144,23 @@ impl SampleStream {
             return None;
         }
         let ms = (every.as_millis() as u64).max(100).to_string();
-        let mut child = Command::new(smi())
+        let mut command = Command::new(smi());
+        command
             .args([QUERY, "--format=csv,noheader,nounits", "-lms", &ms])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
+            .stderr(Stdio::null());
+        // It ends with the daemon (killed or stopped), not left printing forever.
+        // SAFETY: prctl is async-signal-safe. The sampling thread that starts it lives as long as
+        // the daemon.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().ok()?;
         let out = child.stdout.take()?;
         let (tx, lines) = std::sync::mpsc::channel();
         std::thread::spawn(move || {

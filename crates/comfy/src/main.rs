@@ -56,8 +56,8 @@ fn main() {
     let code = match args.get(1).and_then(|a| a.to_str()) {
         Some("__run") => comfy::main(&args[2..]),
         Some("__free") => comfy::free_main(&args[2..]),
-        Some("setup") => holders(true),
-        Some("doctor") => holders(false),
+        Some("setup") => holders(true, std::env::args().any(|a| a == "--yes")),
+        Some("doctor") => holders(false, false),
         _ => queue(Args::parse()),
     };
     std::process::exit(code);
@@ -149,7 +149,7 @@ fn queue(a: Args) -> i32 {
 
 /// The ComfyUIs registered as holders whose release command is not this program's `__free`
 /// (one of an older kwb, or of a kwb-comfy since moved): with `fix`, registered again.
-fn holders(fix: bool) -> i32 {
+fn holders(fix: bool, yes: bool) -> i32 {
     use kawaribanko_client::ask::report;
     let Ok((200, all)) = client::call("GET", "/holders", None, Duration::from_secs(5)) else {
         report(
@@ -176,7 +176,17 @@ fn holders(fix: bool) -> i32 {
             continue;
         }
         let Some((host, port)) = place.rsplit_once(':') else { continue };
-        if fix && post("/holders", &json!({"name": name, "release": [&me, "__free", "--host", host, "--port", port]})) {
+        // Only kwb's own release commands of before; one written by hand stays as it is.
+        let kwb_made = words.first().is_some_and(|w| w.ends_with("/kwb") || *w == "kwb" || w.ends_with("kwb-comfy"))
+            && matches!(words.get(1), Some(&"__comfy-free") | Some(&"__free"));
+        if !kwb_made {
+            continue;
+        }
+        let q = t!("{name} の下ろし方をこの kwb-comfy にする？", "Let {name} go with this kwb-comfy?");
+        if fix
+            && kawaribanko_client::ask::confirm(&q, yes)
+            && post("/holders", &json!({"name": name, "release": [&me, "__free", "--host", host, "--port", port]}))
+        {
             report(true, &t!("{name} の下ろし方をこの kwb-comfy にした", "{name} is let go by this kwb-comfy now"));
         } else {
             ok = false;

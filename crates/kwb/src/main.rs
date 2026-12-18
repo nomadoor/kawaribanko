@@ -34,10 +34,16 @@ fn main() {
             let (name, what) = match old {
                 "__comfy" => ("comfy", "__run"),
                 "__comfy-free" => ("comfy", "__free"),
-                other => ("claude", other),
+                other => ("agents", other),
             };
-            let words = [name.into(), what.into()].into_iter().chain(args[2..].iter().cloned()).collect();
-            cli::external(words)
+            // A hook or a status line must not fail the agent when the integration is not there.
+            let quiet = name == "agents" && cli::integration_path(name).is_none();
+            if quiet {
+                0
+            } else {
+                let words = [name.into(), what.into()].into_iter().chain(args[2..].iter().cloned()).collect();
+                cli::external(words)
+            }
         }
         _ => cli::main(args),
     };

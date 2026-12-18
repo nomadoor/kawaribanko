@@ -1,4 +1,4 @@
-//! `kwb claude line`: the window in one short line, for a status line (Claude Code's `statusLine`).
+//! `kwb agents line`: the window in one short line, for a status line (Claude Code's `statusLine`).
 //! It only asks: when the daemon is not up it prints nothing and never starts one, and it gives
 //! up quickly, because a slow status line holds the next one back.
 

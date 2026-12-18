@@ -464,23 +464,38 @@ pub fn free_main(args: &[std::ffi::OsString]) -> i32 {
 
 /// The whole card's VRAM in use (MiB), read now. With `KAWARIBANKO_FAKE_GPU` (tests), the second
 /// field of that file, as the daemon reads it.
+/// One reading of the memory in use from `program`, given up after 5 seconds (a driver stuck
+/// after sleep would otherwise hold the next job up to the supervisor's limit).
+fn smi_memory(program: &str) -> Option<String> {
+    use std::io::Read;
+    let mut child = std::process::Command::new(program)
+        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < until => std::thread::sleep(Duration::from_millis(50)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut out = String::new();
+    child.stdout.take()?.read_to_string(&mut out).ok()?;
+    Some(out.lines().next()?.trim().to_string()).filter(|l| !l.is_empty())
+}
+
 fn vram_used() -> Option<i64> {
     let text = match std::env::var_os("KAWARIBANKO_FAKE_GPU").filter(|v| !v.is_empty()) {
         Some(fake) => std::fs::read_to_string(fake).ok()?.split(',').nth(1)?.trim().to_string(),
-        None => {
-            let out = std::process::Command::new("nvidia-smi")
-                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-                .stderr(std::process::Stdio::null())
-                .output()
-                .or_else(|_| {
-                    std::process::Command::new("/usr/lib/wsl/lib/nvidia-smi")
-                        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
-                        .stderr(std::process::Stdio::null())
-                        .output()
-                })
-                .ok()?;
-            String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string()
-        }
+        None => ["nvidia-smi", "/usr/lib/wsl/lib/nvidia-smi"].into_iter().find_map(smi_memory)?,
     };
     text.parse::<f64>().ok().map(|v| v as i64)
 }

@@ -211,7 +211,7 @@ enum Cmd {
     /// The line protocol for the Windows widget (the widget starts it)
     #[command(hide = true)]
     Feed,
-    /// kwb NAME ... runs the integration kwb-NAME (kwb-comfy, kwb-claude), as git does
+    /// kwb NAME ... runs the integration kwb-NAME (kwb-comfy, kwb-agents), as git does
     #[command(external_subcommand)]
     External(Vec<OsString>),
 }
@@ -379,6 +379,14 @@ pub fn start_daemon() -> Result<(), String> {
     if daemon_up() {
         return Ok(());
     }
+    if sandboxed() {
+        return Err(t!(
+            "kawaribanko: 窓口のソケットにつなぐことを、この環境（エージェントの sandbox）が許していない。\
+             kwb は sandbox の外で走らせる（Codex なら、sandbox の外で走らせる承認を求める）",
+            "kawaribanko: this environment (an agent's sandbox) does not allow connecting to the queue's socket. \
+             Run kwb outside the sandbox (in Codex, ask for approval to run it outside the sandbox)"
+        ));
+    }
     let home = daemon::home();
     daemon::prepare_home(&home);
     let log = home.join("daemon.log");
@@ -421,6 +429,16 @@ pub fn start_daemon() -> Result<(), String> {
         "kawaribanko: the queue did not start; see {}",
         log.display()
     ))
+}
+
+/// Whether connecting to the socket is refused by a sandbox (a seccomp filter, a landlock rule),
+/// not because no daemon listens.
+fn sandboxed() -> bool {
+    let Ok(r) = kawaribanko_client::reachable(&kawaribanko_client::socket_path()) else { return false };
+    std::os::unix::net::UnixStream::connect(&r.name)
+        .err()
+        .and_then(|e| e.raw_os_error())
+        .is_some_and(|c| c == libc::EPERM || c == libc::EACCES)
 }
 
 pub fn ensure_daemon() {
@@ -1298,12 +1316,18 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
 
 /// `kwb NAME ARGS...` with no such command: the program `kwb-NAME`, from beside this kwb or
 /// from PATH, takes over this process. It gets `KWB` (this kwb), so it calls back the same one.
+/// Where `kwb-NAME` is: beside kwb, else on PATH.
+pub fn integration_path(name: &str) -> Option<std::path::PathBuf> {
+    let program = format!("kwb-{name}");
+    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&program)));
+    beside.filter(|p| p.is_file()).or_else(|| crate::gpu::which(&program).map(std::path::PathBuf::from))
+}
+
 pub fn external(words: Vec<OsString>) -> i32 {
     use std::os::unix::process::CommandExt;
     let Some((name, rest)) = words.split_first() else { return 2 };
     let program = format!("kwb-{}", name.to_string_lossy());
-    let beside = std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join(&program)));
-    let path = beside.filter(|p| p.is_file()).unwrap_or_else(|| std::path::PathBuf::from(&program));
+    let path = integration_path(&name.to_string_lossy()).unwrap_or_else(|| std::path::PathBuf::from(&program));
     let e = std::process::Command::new(&path).args(rest).env("KWB", me()).exec();
     if e.kind() == std::io::ErrorKind::NotFound {
         eprintln!(

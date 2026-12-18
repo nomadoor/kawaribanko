@@ -1,10 +1,10 @@
-//! `kwb-claude`: kawaribanko for Claude Code. `kwb claude ...` runs this program.
+//! `kwb-agents`: kawaribanko for Claude Code. `kwb agents ...` runs this program.
 //!
-//!   kwb claude hook    the PreToolUse hook: refuses GPU work started outside the queue
-//!   kwb claude line    the status line: the queue in one line
-//!   kwb claude rules   the rules the hook goes by, and what is wrong with your file
-//!   kwb claude setup   puts the hook and the status line in Claude Code's settings.json
-//!   kwb claude doctor  checks they are there
+//!   kwb agents hook    the PreToolUse hook: refuses GPU work started outside the queue
+//!   kwb agents line    the status line: the queue in one line
+//!   kwb agents rules   the rules the hook goes by, and what is wrong with your file
+//!   kwb agents setup   puts the hook and the status line in Claude Code's settings.json
+//!   kwb agents doctor  checks they are there
 //!
 //! It reaches the daemon only through its public door (`GET /status`).
 
@@ -23,11 +23,11 @@ fn main() {
         Some("setup") => setup::setup(args.iter().any(|a| a == "--yes")),
         Some("doctor") => setup::doctor(),
         Some("-V" | "--version") => {
-            println!("kwb-claude {}", env!("CARGO_PKG_VERSION"));
+            println!("kwb-agents {}", env!("CARGO_PKG_VERSION"));
             0
         }
         _ => {
-            eprintln!("usage: kwb claude hook | line | rules | setup [--yes] | doctor");
+            eprintln!("usage: kwb agents hook | line | rules | setup [--yes] | doctor");
             2
         }
     };

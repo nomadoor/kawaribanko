@@ -18,11 +18,9 @@ fn wsl() -> bool {
 
 /// The integrations installed with kwb: `kwb-NAME` programs beside it.
 pub fn integrations() -> Vec<(String, PathBuf)> {
-    let mut dirs: Vec<PathBuf> =
+    // Only beside kwb: other programs named kwb-* on PATH need not know `setup` and `doctor`.
+    let dirs: Vec<PathBuf> =
         std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
-    if let Some(path) = std::env::var_os("PATH") {
-        dirs.extend(std::env::split_paths(&path));
-    }
     let mut found: Vec<(String, PathBuf)> = Vec::new();
     for dir in dirs {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
@@ -91,19 +89,31 @@ fn daemon_pid(s: &Status) -> Option<u32> {
 
 /// A daemon left running from before an update: of another version, too old to say, or running
 /// a program file since replaced (an install over the same version).
+/// The pid is 0 for a daemon too old to say whose process was not found: it has to be stopped
+/// by hand.
 fn old_daemon(s: &Status) -> Option<(String, u32)> {
-    let pid = daemon_pid(s)?;
+    let pid = daemon_pid(s);
     let version = s.daemon.as_ref().map(|d| d.version.clone());
-    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
-    let replaced = exe.as_deref().is_some_and(|e| e.ends_with(" (deleted)"));
+    let exe = pid.and_then(|pid| std::fs::read_link(format!("/proc/{pid}/exe")).ok());
+    let replaced = exe.is_some_and(|e| e.to_string_lossy().ends_with(" (deleted)"));
     let old = version.as_deref() != Some(env!("CARGO_PKG_VERSION")) || replaced;
     let shown = version.unwrap_or_else(|| t!("不明（古い）", "unknown (old)"));
-    old.then_some((shown, pid))
+    old.then_some((shown, pid.unwrap_or(0)))
 }
 
 /// Stops the daemon and starts this version. Jobs that run go on: they live under their
 /// supervisors, and the new daemon takes them over.
 fn restart(pid: u32) -> bool {
+    if pid == 0 {
+        report(
+            false,
+            &t!(
+                "窓口の pid が分からない。kwb daemon を止めてから、もう一度",
+                "the queue's pid is not known; stop kwb daemon and run again"
+            ),
+        );
+        return false;
+    }
     // SAFETY: a plain signal to the daemon's pid.
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let until = Instant::now() + Duration::from_secs(10);
@@ -116,6 +126,10 @@ fn restart(pid: u32) -> bool {
 
 pub fn setup(yes: bool, lang: Option<String>) -> i32 {
     // Language first: everything after speaks it (from the next run of kwb on).
+    if let Some(l) = lang.as_deref().filter(|l| !matches!(*l, "en" | "ja")) {
+        report(false, &format!("--lang {l}: en / ja"));
+        return 2;
+    }
     let lang = lang.or_else(|| config_value("lang")).unwrap_or_else(|| {
         let default = if kawaribanko_client::ja() { "ja" } else { "en" };
         choose("Language / 言語", &["en", "ja"], default, yes)
@@ -213,6 +227,19 @@ pub fn doctor() -> i32 {
         report(good, &what);
     };
     println!("kwb {}", env!("CARGO_PKG_VERSION"));
+    // The integrations ship with kwb; kwb passes its names of before (kwb hook, kwb __comfy-free)
+    // on to them, so one left out breaks settings and holders made before.
+    let have: Vec<String> = integrations().into_iter().map(|(n, _)| n).collect();
+    let missing: Vec<&str> = ["agents", "comfy"].into_iter().filter(|n| !have.iter().any(|h| h == n)).collect();
+    check(
+        missing.is_empty(),
+        if missing.is_empty() {
+            t!("連携: {}", "integrations: {}", have.join(", "))
+        } else {
+            let names = missing.iter().map(|n| format!("kwb-{n}")).collect::<Vec<_>>().join(", ");
+            t!("{names} が kwb の隣にない。kwb と同じ場所に入れる", "{names} not beside kwb; install them where kwb is")
+        },
+    );
     let lang = config_value("lang");
     check(
         true,
@@ -260,7 +287,7 @@ pub fn doctor() -> i32 {
                 ),
                 None => check(
                     true,
-                    t!("窓口が動いている（pid {}）", "the queue runs (pid {})", s.daemon.map(|d| d.pid).unwrap_or(0)),
+                    t!("窓口が動いている（pid {}）", "the queue runs (pid {})", daemon_pid(&s).unwrap_or(0)),
                 ),
             }
             let state =

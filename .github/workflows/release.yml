@@ -54,7 +54,7 @@ jobs:
       - name: pack
         run: |
           mkdir -p kawaribanko
-          cp target/x86_64-unknown-linux-musl/release/{kwb,kwb-comfy,kwb-claude} kawaribanko/
+          cp target/x86_64-unknown-linux-musl/release/{kwb,kwb-comfy,kwb-agents} kawaribanko/
           # The Windows helper goes beside kwb: inside WSL, kwb looks for it there.
           cp windows/kwb-winrun.exe kawaribanko/
           cp README.md LICENSE kawaribanko/

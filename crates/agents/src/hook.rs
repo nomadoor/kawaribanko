@@ -1,10 +1,15 @@
-//! `kwb claude hook`: a Claude Code PreToolUse hook for the Bash tool.
+//! `kwb agents hook`: a PreToolUse hook for the shell tool of AI coding agents.
 //!
-//! Reads the hook's JSON on stdin. When the command would start GPU work outside the window
-//! (not through `kwb run` or `kwb comfy`), it answers with a deny and says how to send it
-//! through. Everything else, and every case it cannot read, passes silently: the hook must never
-//! be the thing that stops an agent's work. It also passes everything while no window is open
-//! (no daemon answering), so a stopped window gets in nobody's way.
+//! It reads two shapes of hook input on stdin:
+//! - Claude Code and Codex: `tool_name` `Bash`, the command in `tool_input.command`;
+//!   it answers with `hookSpecificOutput.permissionDecision` `deny`
+//! - Antigravity (agy): `toolCall.name` `run_command`, the command in `toolCall.args.CommandLine`;
+//!   it answers with `decision` `deny` (and `{}` to let it pass, as agy wants JSON back)
+//!
+//! When the command would start GPU work outside the queue (not through `kwb run` or `kwb comfy`),
+//! it refuses and says how to send it through. Everything else, and every case it cannot read,
+//! passes: the hook must never be the thing that stops an agent's work. It also passes everything
+//! while no queue is running (no daemon answering), so a stopped queue gets in nobody's way.
 
 use kawaribanko_client::t;
 use std::io::Read;
@@ -12,28 +17,59 @@ use std::io::Read;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+/// Which agent sent the input, by its shape.
+#[derive(Debug, PartialEq)]
+enum Agent {
+    /// Claude Code, Codex
+    ClaudeLike,
+    /// Antigravity
+    Agy,
+}
+
+/// The agent and the shell command it is about to run, if the input is a shell call.
+fn shell_call(input: &Value) -> Option<(Agent, &str)> {
+    if input.get("tool_name").and_then(Value::as_str) == Some("Bash") {
+        return Some((Agent::ClaudeLike, input.pointer("/tool_input/command")?.as_str()?));
+    }
+    if input.pointer("/toolCall/name").and_then(Value::as_str) == Some("run_command") {
+        return Some((Agent::Agy, input.pointer("/toolCall/args/CommandLine")?.as_str()?));
+    }
+    None
+}
+
+/// The answer that refuses the call, in the agent's own shape.
+fn deny(agent: &Agent, why: &str) -> Value {
+    match agent {
+        Agent::ClaudeLike => json!({
+            "hookSpecificOutput": {
+                "hookEventName": "PreToolUse",
+                "permissionDecision": "deny",
+                "permissionDecisionReason": why,
+            }
+        }),
+        Agent::Agy => json!({"decision": "deny", "reason": why}),
+    }
+}
+
 pub fn main() -> i32 {
     let mut raw = String::new();
     if std::io::stdin().read_to_string(&mut raw).is_err() {
         return 0;
     }
     let Ok(input) = serde_json::from_str::<Value>(&raw) else { return 0 };
-    if input.get("tool_name").and_then(Value::as_str) != Some("Bash") {
-        return 0;
-    }
-    let Some(command) = input.pointer("/tool_input/command").and_then(Value::as_str) else { return 0 };
-    let Some(what) = gpu_work(command) else { return 0 };
-    if !window_open() {
-        return 0;
-    }
-    let out = json!({
-        "hookSpecificOutput": {
-            "hookEventName": "PreToolUse",
-            "permissionDecision": "deny",
-            "permissionDecisionReason": reason(&what),
+    let Some((agent, command)) = shell_call(&input) else {
+        // agy reads stdout as JSON even to let a call pass.
+        if input.get("toolCall").is_some() {
+            println!("{{}}");
         }
-    });
-    println!("{out}");
+        return 0;
+    };
+    let refused = gpu_work(command).filter(|_| window_open());
+    match (refused, &agent) {
+        (Some(what), _) => println!("{}", deny(&agent, &reason(&what))),
+        (None, Agent::Agy) => println!("{{}}"),
+        (None, Agent::ClaudeLike) => {}
+    }
     0
 }
 
@@ -200,7 +236,7 @@ const PREFIXES: &[&str] = &["sudo", "nohup", "time", "exec", "env", "nice", "std
 /// Tools that run a program in a project's environment: `uv run python train.py`.
 const RUNNERS: &[&str] = &["uv", "poetry", "pipenv", "conda", "pixi"];
 
-/// The rules that come with kwb-claude.
+/// The rules that come with kwb-agents.
 pub const DEFAULT_RULES: &str = include_str!("../rules.toml");
 
 /// One kind of GPU work, told by its program and arguments. Every condition given must hold;
@@ -237,7 +273,7 @@ pub struct Rule {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RuleFile {
-    /// Leave out the rules that come with kwb-claude.
+    /// Leave out the rules that come with kwb-agents.
     #[serde(default)]
     replace_defaults: bool,
     #[serde(default, rename = "rule")]
@@ -260,7 +296,7 @@ impl Rules {
     }
 
     /// The rules in force, and what went wrong with the owner's file. A broken file never
-    /// blocks anyone: the rules that come with kwb-claude stay, and `kwb claude rules` says why.
+    /// blocks anyone: the rules that come with kwb-agents stay, and `kwb agents rules` says why.
     pub fn load() -> (Rules, Option<String>) {
         let defaults = parse(DEFAULT_RULES).expect("the default rules parse");
         let path = Self::path();
@@ -446,6 +482,17 @@ fn posts_to(args: &[String], ends: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_shapes_of_input_are_read() {
+        let claude = json!({"tool_name": "Bash", "tool_input": {"command": "ls"}});
+        assert_eq!(shell_call(&claude), Some((Agent::ClaudeLike, "ls")));
+        let agy = json!({"toolCall": {"id": "t", "name": "run_command", "args": {"CommandLine": "ls"}}});
+        assert_eq!(shell_call(&agy), Some((Agent::Agy, "ls")));
+        assert_eq!(shell_call(&json!({"tool_name": "Write"})), None);
+        assert_eq!(deny(&Agent::Agy, "no")["decision"], "deny");
+        assert_eq!(deny(&Agent::ClaudeLike, "no")["hookSpecificOutput"]["permissionDecision"], "deny");
+    }
 
     /// With the rules that come with it only, whatever the developer's own file says.
     fn gpu_work(command: &str) -> Option<String> {

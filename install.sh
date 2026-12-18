@@ -22,7 +22,7 @@ curl -fsSL "$url/SHA256SUMS" -o "$tmp/SHA256SUMS"
 tar xzf "$tmp/k.tar.gz" -C "$tmp"
 
 mkdir -p "$dir"
-for f in kwb kwb-comfy kwb-claude kwb-winrun.exe; do
+for f in kwb kwb-comfy kwb-agents kwb-winrun.exe; do
   install -m 755 "$tmp/kawaribanko/$f" "$dir/$f"
 done
 echo "kawaribanko: installed to $dir"

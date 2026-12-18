@@ -8,7 +8,7 @@ When several agents (and you) start renders, trainings and generations on the sa
 
 - Runs on WSL (with a Windows tray widget) and on plain Linux. Needs one NVIDIA GPU.
 - Written in Rust. One program, `kwb`, is the daemon, the CLI and the supervisor of every job.
-- ComfyUI and Claude Code are supported by separate programs, `kwb-comfy` and `kwb-claude`. The core knows nothing about either.
+- ComfyUI and Claude Code are supported by separate programs, `kwb-comfy` and `kwb-agents`. The core knows nothing about either.
 - Speaks English and Japanese.
 
 ## Install
@@ -17,10 +17,10 @@ When several agents (and you) start renders, trainings and generations on the sa
 curl -fsSL https://raw.githubusercontent.com/nomadoor/kawaribanko/main/install.sh | sh
 ```
 
-This puts `kwb`, `kwb-comfy`, `kwb-claude` and `kwb-winrun.exe` from the latest release into `~/.local/bin` (`KWB_INSTALL_DIR` changes that), then runs `kwb setup`. From source:
+This puts `kwb`, `kwb-comfy`, `kwb-agents` and `kwb-winrun.exe` from the latest release into `~/.local/bin` (`KWB_INSTALL_DIR` changes that), then runs `kwb setup`. From source:
 
 ```bash
-cargo install --git https://github.com/nomadoor/kawaribanko kwb kwb-comfy kwb-claude
+cargo install --git https://github.com/nomadoor/kawaribanko kwb kwb-comfy kwb-agents
 kwb setup
 ```
 
@@ -29,7 +29,7 @@ kwb setup
 - picks the language and writes it to `~/.config/kawaribanko/config.toml` (`--lang en` / `--lang ja`)
 - checks that the GPU can be read, and starts the queue. A queue of an older version left running is restarted; running jobs go on
 - inside WSL, checks for `kwb-winrun.exe`
-- runs `setup` of each integration it finds: `kwb claude setup` adds the hook and the status line to Claude Code's `settings.json`; `kwb comfy setup` fixes old registrations
+- runs `setup` of each integration it finds: `kwb agents setup` adds the hook to Claude Code, Codex and Antigravity (and the status line to Claude Code); `kwb comfy setup` fixes old registrations
 
 When something does not work, `kwb doctor` says what is missing, one line per check.
 
@@ -60,7 +60,7 @@ kwb status
 | `kwb holder [NAME [--remove \| -- CMD...]]` | List, register or remove holders (see Holders) |
 | `kwb serve NAME [--ready CMD] [--label] [--detach] -- CMD...` | Start a server in its turn, give the turn back once it is ready, and keep it as a holder |
 | `kwb setup [--yes] [--lang en]` / `kwb doctor` | Set up after installing / check what is missing |
-| `kwb NAME ...` | As git does, runs `kwb-NAME` from beside `kwb` or from PATH (`kwb comfy`, `kwb claude`) |
+| `kwb NAME ...` | As git does, runs `kwb-NAME` from beside `kwb` or from PATH (`kwb comfy`, `kwb agents`) |
 
 The language is taken from `KAWARIBANKO_LANG`, then `lang` in `config.toml`, then the locale (`LC_ALL`, `LC_MESSAGES`, `LANG`). Anything that does not start with `ja` is English.
 
@@ -75,27 +75,36 @@ The language is taken from `KAWARIBANKO_LANG`, then `lang` in `config.toml`, the
 - A cancelled job exits 130; one ended by a signal, 128+N
 - If a job leaves at least 1 GB more VRAM held than at its lowest while it ran, `kwb run` and `kwb show` say so. It is the sign of a server left behind unregistered; start such servers with `kwb serve`
 
-### Claude Code: the hook
+### The hook: Claude Code, Codex, Antigravity
 
-`kwb claude hook` (in `kwb-claude`) is a PreToolUse hook. When Bash is about to start GPU work outside the queue, it refuses and says how to send it through `kwb run`. `kwb claude setup` adds it to `~/.claude/settings.json`. By hand:
+`kwb agents hook` (in `kwb-agents`) is a PreToolUse hook for the shell tool of AI coding agents. When an agent is about to start GPU work outside the queue, it refuses and tells the agent how to send it through `kwb run`; the agents tried (Claude Code, Codex, Antigravity's Gemini) then do so on their own. `kwb agents setup` adds it for each agent it finds:
+
+| Agent | File | Notes |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json` (`CLAUDE_CONFIG_DIR`) | also the status line below |
+| Codex | `~/.codex/hooks.json` (`CODEX_HOME`) | Codex runs a new hook only once you trust it in its `/hooks` |
+| Antigravity (agy) | `~/.gemini/config/hooks.json` | under the name `kawaribanko`, on `run_command` |
+
+By hand, for Claude Code and Codex:
 
 ```json
 {
   "hooks": {
     "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 10,
-      "command": "[ -x \"$HOME/.local/bin/kwb-claude\" ] && \"$HOME/.local/bin/kwb-claude\" hook || true"}]}]
+      "command": "[ -x \"$HOME/.local/bin/kwb-agents\" ] && \"$HOME/.local/bin/kwb-agents\" hook || true"}]}]
   }
 }
 ```
 
-- It refuses Blender renders (`-b`, `-f`, `-a`), training (`train*.py`, `torchrun`, `accelerate launch`, `ns-train`), ffmpeg with NVENC, and POSTs to ComfyUI's `/prompt`. The list is [`crates/claude/rules.toml`](crates/claude/rules.toml). Add your own in `~/.config/kawaribanko/hook.toml` in the same form (`replace_defaults = true` replaces the list). `kwb claude rules` prints the rules in force, and why your file cannot be read if it cannot
+- It refuses Blender renders (`-b`, `-f`, `-a`), training (`train*.py`, `torchrun`, `accelerate launch`, `ns-train`), ffmpeg with NVENC, and POSTs to ComfyUI's `/prompt`. The list is [`crates/agents/rules.toml`](crates/agents/rules.toml). Add your own in `~/.config/kawaribanko/hook.toml` in the same form (`replace_defaults = true` replaces the list). `kwb agents rules` prints the rules in force, and why your file cannot be read if it cannot
 - Commands starting with `kwb`, light ones like `blender --version`, and anything it cannot read pass
 - While no daemon runs, it refuses nothing: a stopped queue gets in nobody's way
 - It goes by names only, so there are endless ways around it. It is a reminder for agents that forgot, not a lock
+- Codex runs commands in a sandbox that cannot reach the queue's socket. `kwb run` says so, and Codex then asks you to approve running it outside the sandbox. That is as it should be: a queued job runs outside any sandbox
 
 ### Claude Code: the status line
 
-`kwb claude line` prints the queue in one line, under Claude Code's input box (`kwb claude setup` adds it, unless another status line is set):
+`kwb agents line` prints the queue in one line, under Claude Code's input box (`kwb agents setup` adds it, unless another status line is set):
 
 ```text
 GPU ComfyUI krea2 · 3m left · 2 waiting
@@ -203,7 +212,7 @@ Settings for testing and tuning:
 | `crates/client` | Talking to the daemon (state folder, secret, one request over the socket), the language. Used by `kwb` and the integrations |
 | `crates/kwb` | Daemon, CLI, supervisor, `kwb setup` / `kwb doctor`. Knows no particular software |
 | `crates/comfy` | `kwb-comfy` (`kwb comfy`). Talks to the daemon only through `kwb run`, `/holders`, `/servers` and `/status` |
-| `crates/claude` | `kwb-claude` (`kwb claude hook / line / rules / setup / doctor`) |
+| `crates/agents` | `kwb-agents` (`kwb agents hook / line / rules / setup / doctor`): the hook for Claude Code, Codex and Antigravity, and Claude Code's status line |
 | `crates/winrun` | `kwb-winrun.exe`, the Windows helper. Built on Windows |
 | `crates/widget` | The Windows widget (Tauri 2). Built on Windows, outside the root workspace |
 | `tests/test_daemon.py` | End-to-end tests: real daemons against a fake GPU, driven from outside. Python standard library only |

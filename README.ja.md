@@ -2,7 +2,7 @@
 
 [English](README.md) | 日本語
 
-1枚のGPUを、本人とAIエージェントがかわりばんこに使うための窓口。WSL（Windowsのウィジェット付き）と、素の Linux で動く。NVIDIAのGPUが1枚要る。Rust で書いてあり、`kwb` という一つの実行ファイルがデーモンも CLI も作業の監督も兼ねる。ComfyUI と Claude Code との連携は、別の実行ファイル `kwb-comfy` と `kwb-claude` にある。
+1枚のGPUを、本人とAIエージェントがかわりばんこに使うための窓口。WSL（Windowsのウィジェット付き）と、素の Linux で動く。NVIDIAのGPUが1枚要る。Rust で書いてあり、`kwb` という一つの実行ファイルがデーモンも CLI も作業の監督も兼ねる。ComfyUI と Claude Code との連携は、別の実行ファイル `kwb-comfy` と `kwb-agents` にある。
 
 ## 入れ方
 
@@ -10,10 +10,10 @@
 curl -fsSL https://raw.githubusercontent.com/nomadoor/kawaribanko/main/install.sh | sh
 ```
 
-最新のリリースから `kwb`、`kwb-comfy`、`kwb-claude`、`kwb-winrun.exe` を `~/.local/bin` に入れ（`KWB_INSTALL_DIR` で変えられる）、`kwb setup` を起こす。ソースから作るなら:
+最新のリリースから `kwb`、`kwb-comfy`、`kwb-agents`、`kwb-winrun.exe` を `~/.local/bin` に入れ（`KWB_INSTALL_DIR` で変えられる）、`kwb setup` を起こす。ソースから作るなら:
 
 ```bash
-cargo install --git https://github.com/nomadoor/kawaribanko kwb kwb-comfy kwb-claude
+cargo install --git https://github.com/nomadoor/kawaribanko kwb kwb-comfy kwb-agents
 kwb setup
 ```
 
@@ -22,7 +22,7 @@ kwb setup
 - 言語を決めて `~/.config/kawaribanko/config.toml` に書く（`--lang ja` / `--lang en`）
 - GPUが読めるか確かめ、窓口を起こす。古い版の窓口が動いていれば起こし直す（走っている作業は続く）
 - WSL の中なら、`kwb-winrun.exe` があるか見る
-- 見つかった連携の `setup` を呼ぶ。`kwb claude setup` は Claude Code の `settings.json` にフックとステータスラインを入れ、`kwb comfy setup` は古い登録を直す
+- 見つかった連携の `setup` を呼ぶ。`kwb agents setup` は Claude Code、Codex、Antigravity にフックを（Claude Code にはステータスラインも）入れ、`kwb comfy setup` は古い登録を直す
 
 うまく動かないときは `kwb doctor` が、何が足りないかを一行ずつ言う。
 
@@ -53,7 +53,7 @@ kwb status
 | `kwb holder [NAME [--remove \| -- CMD...]]` | 居座りの一覧、登録、外す（下の「居座り」） |
 | `kwb serve NAME [--ready CMD] [--label] [--detach] -- CMD...` | サーバーを順番が来てから起こし、準備ができたら順番を返して居座りにする（下の「居座り」） |
 | `kwb setup [--yes] [--lang ja]` / `kwb doctor` | 入れたあとの準備 / 何が足りないかを確かめる |
-| `kwb NAME ...` | git と同じく、`kwb` の隣か PATH の `kwb-NAME` を起こす（`kwb comfy`、`kwb claude`） |
+| `kwb NAME ...` | git と同じく、`kwb` の隣か PATH の `kwb-NAME` を起こす（`kwb comfy`、`kwb agents`） |
 
 言語は `KAWARIBANKO_LANG`、`config.toml` の `lang`、ロケール（`LC_ALL`、`LC_MESSAGES`、`LANG`）の順で決まり、`ja` で始まらなければ英語になる。
 
@@ -67,24 +67,34 @@ kwb status
 - 取り消された作業は終了コード130。シグナルで終わった作業は128+N
 - 作業のあと、走っていたあいだのいちばん低いときより VRAM が 1GB 以上増えたままなら、`kwb run` の終わりと `kwb show` に出る。登録のないサーバーが残っている印なので、そういうサーバーは `kwb serve` で起こす（登録された居座りに投げただけなら、その居座りはほかの作業の前に下ろされる）
 
-### Claude Code のフック
+### フック（Claude Code、Codex、Antigravity）
 
-`kwb claude hook` は Claude Code の PreToolUse フック（中身は別の実行ファイル `kwb-claude`）。Bash で窓口を通さずにGPUの作業を始めようとすると、断って `kwb run` の使い方を返す。`kwb claude setup` が `~/.claude/settings.json` に入れる。手で入れるなら:
+`kwb agents hook` は、AIのエージェントのシェルの道具に掛ける PreToolUse フック（中身は別の実行ファイル `kwb-agents`）。窓口を通さずにGPUの作業を始めようとすると、断って `kwb run` の使い方を返す。試したエージェント（Claude Code、Codex、Antigravity の Gemini）は、断られると自分で `kwb run` に包み直した。`kwb agents setup` が、見つかったエージェントそれぞれに入れる。
+
+| エージェント | ファイル | 注意 |
+|---|---|---|
+| Claude Code | `~/.claude/settings.json`（`CLAUDE_CONFIG_DIR`） | 下のステータスラインも |
+| Codex | `~/.codex/hooks.json`（`CODEX_HOME`） | 新しいフックは、Codex の `/hooks` で信頼するまで走らない |
+| Antigravity（agy） | `~/.gemini/config/hooks.json` | 名前 `kawaribanko`、`run_command` に掛ける |
+
+Claude Code と Codex に手で入れるなら:
 
 ```json
 {
   "hooks": {
     "PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "timeout": 10,
-      "command": "[ -x \"$HOME/.cargo/bin/kwb-claude\" ] && \"$HOME/.cargo/bin/kwb-claude\" hook || true"}]}]
+      "command": "[ -x \"$HOME/.cargo/bin/kwb-agents\" ] && \"$HOME/.cargo/bin/kwb-agents\" hook || true"}]}]
   }
 }
 ```
 
 ほかのフックがあるときは、`hooks` の中に足す。
 
+- Codex は sandbox の中でコマンドを走らせ、そこからは窓口のソケットにつなげない。`kwb run` がそう言い、Codex は sandbox の外で走らせる承認を求めてくる。並べた作業はどのみち sandbox の外で走るので、それでよい
+
 ### Claude Code のステータスライン
 
-`kwb claude line` は窓口を一行で出す（`kwb claude setup` が入れる。別のステータスラインがあれば触らない）。いつも見ている Claude Code の入力欄の下に、空くまでの残りが出る。
+`kwb agents line` は窓口を一行で出す（`kwb agents setup` が入れる。別のステータスラインがあれば触らない）。いつも見ている Claude Code の入力欄の下に、空くまでの残りが出る。
 
 ```text
 GPU ComfyUI krea2 · 残り3分 · 待ち2
@@ -99,13 +109,13 @@ GPU 空き
 {
   "statusLine": {
     "type": "command",
-    "command": "[ -x \"$HOME/.cargo/bin/kwb-claude\" ] && \"$HOME/.cargo/bin/kwb-claude\" line || true",
+    "command": "[ -x \"$HOME/.cargo/bin/kwb-agents\" ] && \"$HOME/.cargo/bin/kwb-agents\" line || true",
     "refreshInterval": 5
   }
 }
 ```
 
-- 断るのは、Blenderのレンダリング（`-b`、`-f`、`-a`）、学習（`train*.py`、`torchrun`、`accelerate launch`、`ns-train`）、NVENCを使う ffmpeg、ComfyUIの `/prompt` へのPOST。この一覧は [`crates/claude/rules.toml`](crates/claude/rules.toml) にあり、`~/.config/kawaribanko/hook.toml` に同じ形で書けば足せる（`replace_defaults = true` で置き換え）。`kwb claude rules` で、いま効いている一覧と、自分のファイルが読めないときの理由が出る
+- 断るのは、Blenderのレンダリング（`-b`、`-f`、`-a`）、学習（`train*.py`、`torchrun`、`accelerate launch`、`ns-train`）、NVENCを使う ffmpeg、ComfyUIの `/prompt` へのPOST。この一覧は [`crates/agents/rules.toml`](crates/agents/rules.toml) にあり、`~/.config/kawaribanko/hook.toml` に同じ形で書けば足せる（`replace_defaults = true` で置き換え）。`kwb agents rules` で、いま効いている一覧と、自分のファイルが読めないときの理由が出る
 - `kwb` で始まるコマンド、`blender --version` のような軽いもの、読めない入力は通す
 - デーモンが動いていないときは何も断らない。窓口が止まっているあいだは邪魔をしない
 - 名前で見ているだけなので、すり抜ける書き方はいくらでもある。守らせる仕組みではなく、忘れたときに思い出させるためのもの
@@ -229,7 +239,7 @@ cargo build --release --manifest-path \\wsl.localhost\Ubuntu\home\<you>\kawariba
 | `crates/client` | 窓口と話すためのライブラリ（状態フォルダ、秘密、ソケットでの一回の要求）。`kwb` と連携が使う |
 | `crates/kwb` | デーモン、CLI、作業の監督、`kwb setup` と `kwb doctor`（`setup.rs`）。順番（`order.rs`）、見込み（`estimate.rs`）、GPUの判定（`gpu.rs`）、/proc の見張り（`procs.rs`）、SQLite（`store.rs`）、HTTP（`http.rs`）。特定のソフトのことは知らない。`kwb 名前 ...` は、git と同じく PATH の上の `kwb-名前` を起こす |
 | `crates/comfy` | `kwb-comfy`（`kwb comfy`）。ComfyUIに投げて、終わるまで見る。進みを読む WebSocket、居座りとしての下ろし方（`kwb-comfy __free`）。本体とは `kwb run`、`/holders`、`/servers`、`/status` でだけ話す |
-| `crates/claude` | `kwb-claude`（`kwb claude hook / line / rules`）。Claude Code のフックとステータスライン。断る決まりは `rules.toml` |
+| `crates/agents` | `kwb-agents`（`kwb agents hook / line / rules / setup / doctor`）。Claude Code、Codex、Antigravity のフックと、Claude Code のステータスライン。断る決まりは `rules.toml` |
 | `crates/kwb/src/feed.rs` | `kwb feed`。窓のための行の出入り口 |
 | `crates/winrun` | `kwb-winrun.exe`。Windowsのプログラムを Job Object の中で走らせる手伝い。Windows でだけビルドする |
 | `crates/widget` | Windowsの窓（Tauri 2）。Windows でだけビルドし、ルートの workspace には入れない。画面は `ui/`、見本は `design/widget.html` |

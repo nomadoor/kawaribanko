@@ -1,6 +1,6 @@
 [package]
-name = "kwb-claude"
-description = "kawaribanko for Claude Code: a hook that sends GPU work through the queue, and a status line (`kwb claude`)"
+name = "kwb-agents"
+description = "kawaribanko for Claude Code: a hook that sends GPU work through the queue, and a status line (`kwb agents`)"
 version.workspace = true
 edition.workspace = true
 license = "MIT"

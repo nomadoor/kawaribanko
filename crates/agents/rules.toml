@@ -1,4 +1,4 @@
-# What `kwb claude hook` refuses to run outside the GPU queue: one [[rule]] per kind of work.
+# What `kwb agents hook` refuses to run outside the GPU queue: one [[rule]] per kind of work.
 # Your own rules go in ~/.config/kawaribanko/hook.toml, in the same form; they are added to
 # these (or replace them, with `replace_defaults = true` at the top of your file).
 #

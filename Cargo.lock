@@ -268,7 +268,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "kwb-claude"
+name = "kwb-agents"
 version = "0.2.0"
 dependencies = [
  "kawaribanko-client",
