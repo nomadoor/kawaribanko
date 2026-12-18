@@ -225,7 +225,8 @@ pub struct Rule {
     /// For python: the script's file name (`train*.py`). `*` matches anything.
     #[serde(default)]
     pub scripts: Vec<String>,
-    /// For python: the module of `-m`, whole or its last part (`train*`).
+    /// For python: the module of `-m`: the whole name when the pattern has a dot
+    /// (`torch.distributed.run`), else its last part (`train*`).
     #[serde(default)]
     pub modules: Vec<String>,
     /// For HTTP clients (curl, wget, http, xh): a POST to a URL whose path ends so (`/prompt`).
@@ -374,7 +375,7 @@ fn matches(r: &Rule, name: &str, args: &[String], own: &[String], target: Option
         let hit = match target {
             Some(PyTarget::Module(m)) => {
                 let last = m.rsplit('.').next().unwrap_or(m);
-                r.modules.iter().any(|g| glob(g, m) || glob(g, last))
+                r.modules.iter().any(|g| if g.contains('.') { glob(g, m) } else { glob(g, last) })
             }
             Some(PyTarget::Script(s)) => r.scripts.iter().any(|g| glob(g, s)),
             _ => false,
@@ -445,6 +446,12 @@ fn posts_to(args: &[String], ends: &[String]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// With the rules that come with it only, whatever the developer's own file says.
+    fn gpu_work(command: &str) -> Option<String> {
+        let rules = Rules(parse(DEFAULT_RULES).unwrap().rules);
+        segments(command).into_iter().find_map(|words| judge(&words, &rules))
+    }
 
     #[test]
     fn gpu_work_outside_the_window_is_caught() {

@@ -123,7 +123,8 @@ fn queue(a: Args) -> i32 {
     let label = a.label.unwrap_or_else(|| format!("ComfyUI {stem}"));
     let key = a.key.unwrap_or_else(|| format!("comfy:{stem}"));
     let mut run = Command::new(&kwb);
-    run.args(["run", "--label", &label, "--key", &key, "--uses", &holder]);
+    // flag=value: a value that starts with - is still a value.
+    run.args(["run".to_string(), format!("--label={label}"), format!("--key={key}"), format!("--uses={holder}")]);
     for (flag, value) in [
         ("--eta", a.eta),
         ("--after", a.after.map(|n| n.to_string())),
@@ -131,7 +132,7 @@ fn queue(a: Args) -> i32 {
         ("--submit-id", a.submit_id),
     ] {
         if let Some(v) = value {
-            run.args([flag, &v]);
+            run.arg(format!("{flag}={v}"));
         }
     }
     if a.detach {
@@ -158,8 +159,16 @@ fn holders(fix: bool) -> i32 {
         return 0;
     };
     let me = me();
+    let served: Vec<Value> = client::call("GET", "/servers", None, Duration::from_secs(5))
+        .ok()
+        .and_then(|(_, v)| v.as_array().cloned())
+        .unwrap_or_default();
     let mut ok = true;
     for (name, argv) in all.as_object().into_iter().flatten() {
+        // A server of kwb serve is let go by stopping it; its name is its own.
+        if served.contains(&json!(name)) {
+            continue;
+        }
         let Some(place) = name.strip_prefix("ComfyUI ") else { continue };
         let words: Vec<&str> = argv.as_array().into_iter().flatten().filter_map(Value::as_str).collect();
         if words.first() == Some(&me.as_str()) && words.get(1) == Some(&"__free") {

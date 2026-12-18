@@ -8,5 +8,6 @@ license = "MIT"
 [dependencies]
 kawaribanko-client = { path = "../client" }
 serde.workspace = true
-serde_json.workspace = true
+# The owner's settings.json keeps the order of its keys when it is written back.
+serde_json = { workspace = true, features = ["preserve_order"] }
 toml = { version = "0.8", default-features = false, features = ["parse"] }

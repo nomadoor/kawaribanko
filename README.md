@@ -215,7 +215,6 @@ An integration is any program named `kwb-NAME`. `kwb NAME ...` runs it with `KWB
 ```bash
 cargo test
 cargo build && python3 -m unittest tests.test_daemon
-KAWARIBANKO_LANG=en python3 -m unittest tests.test_daemon
 node --test crates/widget/tests/*.test.js
 ```
 

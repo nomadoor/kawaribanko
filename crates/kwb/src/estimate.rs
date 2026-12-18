@@ -79,11 +79,10 @@ pub fn remaining(expected: Option<f64>, elapsed: f64, durations: &[f64]) -> Opti
 pub fn written_left(tail: &str) -> Option<(String, f64)> {
     let line =
         tail.lines().rev().find(|l| l.starts_with("kawaribanko: progress ") || l.starts_with("kawaribanko: 進み "))?;
-    let left = match line.split_once(", about ") {
-        Some((_, rest)) => rest.strip_suffix("s left")?,
-        None => line.split("、残り約").nth(1)?.strip_suffix("秒")?,
-    };
-    Some((line.to_string(), left.parse::<f64>().ok()?))
+    // From the end: a step's name may hold the same words.
+    let en = line.rsplit_once(", about ").and_then(|(_, rest)| rest.strip_suffix("s left"));
+    let ja = || line.rsplit_once("、残り約").and_then(|(_, rest)| rest.strip_suffix("秒"));
+    Some((line.to_string(), en.or_else(ja)?.parse::<f64>().ok()?))
 }
 
 /// How far a job is, as the last progress its log shows: the last line with a percentage

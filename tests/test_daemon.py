@@ -1464,6 +1464,12 @@ class HookTest(unittest.TestCase):
         self.d.proc.wait()
         self.assertIsNone(self.hook("python train.py"))
 
+    def test_the_old_name_kwb_hook_still_works(self):
+        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+                             input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "blender -b a.blend -f 1"}}))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('"deny"', out.stdout)
+
     def test_the_owners_rules_add_to_the_ones_that_come_with_it(self):
         mine = '[[rule]]\nwhat = "upscale"\nprograms = ["realesrgan"]\nflags = ["-i"]\n'
         self.assertIn("upscale", self.hook("realesrgan -i a.png -o b.png", rules=mine)["permissionDecisionReason"])

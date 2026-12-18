@@ -32,8 +32,8 @@ case ":$PATH:" in
 esac
 
 # Questions need a terminal; piped into sh, stdin is the script.
-if [ -t 1 ] && [ -r /dev/tty ]; then
-  "$dir/kwb" setup < /dev/tty
+if [ -t 1 ] && { : < /dev/tty; } 2>/dev/null; then
+  "$dir/kwb" setup < /dev/tty || true
 else
   echo "kawaribanko: now run: kwb setup"
 fi

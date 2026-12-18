@@ -16,7 +16,7 @@ fn wsl() -> bool {
     Path::new("/dev/dxg").exists() || std::env::var_os("WSL_DISTRO_NAME").is_some()
 }
 
-/// The integrations: `kwb-NAME` programs beside this kwb and on PATH, one per name (beside first).
+/// The integrations installed with kwb: `kwb-NAME` programs beside it.
 pub fn integrations() -> Vec<(String, PathBuf)> {
     let mut dirs: Vec<PathBuf> =
         std::env::current_exe().ok().and_then(|e| e.parent().map(Path::to_path_buf)).into_iter().collect();
@@ -73,27 +73,45 @@ fn daemon_status() -> Option<Status> {
     (code == 200).then(|| serde_json::from_value(v).ok()).flatten()
 }
 
-/// A daemon of another version, left running from before an update.
+/// The daemon's pid: as it says, or for a daemon too old to say, the `kwb daemon` of this
+/// user whose working folder is the state folder (the daemon works in it).
+fn daemon_pid(s: &Status) -> Option<u32> {
+    if let Some(d) = &s.daemon {
+        return Some(d.pid);
+    }
+    let home = kawaribanko_client::home();
+    crate::procs::all_pids().into_iter().find_map(|pid| {
+        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        let words: Vec<&[u8]> = raw.split(|&b| b == 0).filter(|w| !w.is_empty()).collect();
+        let is_daemon = words.len() == 2 && words[0].ends_with(b"kwb") && words[1] == b"daemon";
+        let here = std::fs::read_link(format!("/proc/{pid}/cwd")).is_ok_and(|c| c == home);
+        (is_daemon && here).then_some(pid as u32)
+    })
+}
+
+/// A daemon left running from before an update: of another version, too old to say, or running
+/// a program file since replaced (an install over the same version).
 fn old_daemon(s: &Status) -> Option<(String, u32)> {
-    let d = s.daemon.as_ref();
-    let version = d.map(|d| d.version.clone()).unwrap_or_else(|| t!("不明（古い）", "unknown (old)"));
-    (version != env!("CARGO_PKG_VERSION")).then(|| (version, d.map(|d| d.pid).unwrap_or(0)))
+    let pid = daemon_pid(s)?;
+    let version = s.daemon.as_ref().map(|d| d.version.clone());
+    let exe = std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(|p| p.to_string_lossy().into_owned());
+    let replaced = exe.as_deref().is_some_and(|e| e.ends_with(" (deleted)"));
+    let old = version.as_deref() != Some(env!("CARGO_PKG_VERSION")) || replaced;
+    let shown = version.unwrap_or_else(|| t!("不明（古い）", "unknown (old)"));
+    old.then_some((shown, pid))
 }
 
 /// Stops the daemon and starts this version. Jobs that run go on: they live under their
 /// supervisors, and the new daemon takes them over.
 fn restart(pid: u32) -> bool {
-    if pid == 0 {
-        return false;
-    }
-    // SAFETY: a plain signal to a pid the daemon gave for itself.
+    // SAFETY: a plain signal to the daemon's pid.
     unsafe { libc::kill(pid as i32, libc::SIGTERM) };
     let until = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < until && daemon_status().is_some() {
+    while Instant::now() < until && std::path::Path::new(&format!("/proc/{pid}")).exists() {
         std::thread::sleep(Duration::from_millis(200));
     }
     let _ = crate::cli::start_daemon();
-    daemon_status().and_then(|s| s.daemon).is_some_and(|d| d.version == env!("CARGO_PKG_VERSION"))
+    daemon_status().is_some_and(|s| old_daemon(&s).is_none())
 }
 
 pub fn setup(yes: bool, lang: Option<String>) -> i32 {
@@ -209,11 +227,14 @@ pub fn doctor() -> i32 {
     {
         use std::os::unix::fs::MetadataExt;
         match std::fs::metadata(&home) {
-            Ok(m) => check(
-                m.uid() == kawaribanko_client::uid() && m.mode() & 0o077 == 0,
+            Ok(m) if m.uid() == kawaribanko_client::uid() && m.mode() & 0o077 == 0 => {
+                check(true, t!("状態のフォルダ: {}", "state folder: {}", home.display()))
+            }
+            Ok(_) => check(
+                false,
                 t!(
-                    "状態のフォルダ: {} （自分だけが開ける必要がある）",
-                    "state folder: {} (must be yours alone)",
+                    "状態のフォルダ {} は自分だけが開けるようにする（chmod 700）",
+                    "the state folder {} must be yours alone (chmod 700)",
                     home.display()
                 ),
             ),

@@ -22,8 +22,8 @@ jobs:
       - run: cargo test
       - run: cargo build
       # The end-to-end tests run real daemons against a fake GPU; no GPU is needed.
+      # In Japanese, as the tests look for; EnglishTest checks the English.
       - run: python3 -m unittest tests.test_daemon
-      - run: KAWARIBANKO_LANG=en python3 -m unittest tests.test_daemon
       - uses: actions/setup-node@v4
         with:
           node-version: 22

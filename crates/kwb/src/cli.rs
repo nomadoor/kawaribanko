@@ -1298,7 +1298,7 @@ pub fn unserve(args: &[std::ffi::OsString]) -> i32 {
 
 /// `kwb NAME ARGS...` with no such command: the program `kwb-NAME`, from beside this kwb or
 /// from PATH, takes over this process. It gets `KWB` (this kwb), so it calls back the same one.
-fn external(words: Vec<OsString>) -> i32 {
+pub fn external(words: Vec<OsString>) -> i32 {
     use std::os::unix::process::CommandExt;
     let Some((name, rest)) = words.split_first() else { return 2 };
     let program = format!("kwb-{}", name.to_string_lossy());

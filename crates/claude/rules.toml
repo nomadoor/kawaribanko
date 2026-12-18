@@ -8,7 +8,7 @@
 #   contains  any argument containing any of these
 #   first     the first argument
 #   scripts   for python: the script's file name; * matches anything
-#   modules   for python: the module of -m, whole or its last part
+#   modules   for python: the module of -m (whole with a dot in the pattern, else its last part)
 #   posts_to  for curl, wget, http, xh: a POST to a URL whose path ends so
 #
 # Every condition given must hold; flags and contains hold when any one of them does.

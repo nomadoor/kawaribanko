@@ -462,10 +462,27 @@ pub fn free_main(args: &[std::ffi::OsString]) -> i32 {
     0
 }
 
-/// The whole card's VRAM in use (MiB), as the daemon last read it.
+/// The whole card's VRAM in use (MiB), read now. With `KAWARIBANKO_FAKE_GPU` (tests), the second
+/// field of that file, as the daemon reads it.
 fn vram_used() -> Option<i64> {
-    let (code, v) = client::call("GET", "/status", None, Duration::from_secs(3)).ok()?;
-    (code == 200).then(|| v.pointer("/gpu/mem_used").and_then(Value::as_i64)).flatten()
+    let text = match std::env::var_os("KAWARIBANKO_FAKE_GPU").filter(|v| !v.is_empty()) {
+        Some(fake) => std::fs::read_to_string(fake).ok()?.split(',').nth(1)?.trim().to_string(),
+        None => {
+            let out = std::process::Command::new("nvidia-smi")
+                .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                .stderr(std::process::Stdio::null())
+                .output()
+                .or_else(|_| {
+                    std::process::Command::new("/usr/lib/wsl/lib/nvidia-smi")
+                        .args(["--query-gpu=memory.used", "--format=csv,noheader,nounits"])
+                        .stderr(std::process::Stdio::null())
+                        .output()
+                })
+                .ok()?;
+            String::from_utf8_lossy(&out.stdout).lines().next()?.trim().to_string()
+        }
+    };
+    text.parse::<f64>().ok().map(|v| v as i64)
 }
 
 fn random_hex(bytes: usize) -> String {

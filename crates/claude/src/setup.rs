@@ -29,10 +29,35 @@ fn command(me: &str, what: &str) -> String {
     format!("[ -x {q} ] && {q} {what} || true")
 }
 
-/// A command of ours: this program's, or kwb's own of before the split.
+/// A command of ours: this program's, or kwb's own of before the split, as written by setup or
+/// as the README showed them (`"$HOME/.cargo/bin/kwb" hook`, `kwb line`). Nothing else that
+/// merely mentions kwb.
 fn ours(cmd: &str, what: &str) -> bool {
-    (cmd.contains("kwb-claude") || cmd.contains("/kwb\"") || cmd.contains("kwb ") || cmd.contains("/kwb "))
-        && cmd.contains(&format!(" {what}"))
+    let cmd = cmd.trim();
+    ["kwb-claude\"", "kwb-claude", "/kwb\"", "/kwb"].iter().any(|end| {
+        let call = format!("{end} {what}");
+        cmd.ends_with(&call) || cmd.contains(&format!("{call} ||")) || cmd.contains(&format!("{call};"))
+    }) || cmd == format!("kwb {what}")
+        || cmd == format!("kwb-claude {what}")
+        || cmd.starts_with(&format!("kwb {what} ||"))
+}
+
+/// Whether the settings run this program's hook on Bash, and its status line.
+fn present(settings: &Value, me: &str) -> (bool, bool) {
+    let hook = command(me, "hook");
+    let has_hook = settings
+        .pointer("/hooks/PreToolUse")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter(|g| {
+            g.get("matcher").and_then(Value::as_str).is_some_and(|m| m.split('|').any(|m| m == "Bash" || m == "*"))
+        })
+        .flat_map(|g| g.get("hooks").and_then(Value::as_array).into_iter().flatten())
+        .any(|h| h.get("command").and_then(Value::as_str) == Some(hook.as_str()));
+    let has_line =
+        settings.pointer("/statusLine/command").and_then(Value::as_str) == Some(command(me, "line").as_str());
+    (has_hook, has_line)
 }
 
 /// The settings with our hook and status line in place. The second value says what changed.
@@ -94,8 +119,11 @@ pub fn setup(yes: bool) -> i32 {
         },
         Err(_) => Value::Object(Map::new()),
     };
-    let (new, said) = with_ours(old.clone(), &me());
-    if new == old {
+    let me = me();
+    let (new, said) = with_ours(old.clone(), &me);
+    let (has_hook, has_line) = present(&old, &me);
+    let other_line = old.pointer("/statusLine/command").and_then(Value::as_str).is_some_and(|c| !ours(c, "line"));
+    if new == old || (has_hook && (has_line || other_line)) {
         report(true, &t!("Claude Code の設定はもう入っている", "Claude Code is set up already"));
         return 0;
     }
@@ -134,21 +162,19 @@ pub fn doctor() -> i32 {
     let path = settings_path();
     let settings: Value =
         std::fs::read_to_string(&path).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null);
-    let mine = me();
-    let (new, _) = with_ours(settings.clone(), &mine);
-    let hook_ok = new.get("hooks") == settings.get("hooks");
-    let line_ok = new.get("statusLine") == settings.get("statusLine");
+    let (hook_ok, line_ok) = present(&settings, &me());
     report(hook_ok, &t!("フック（{}）", "the hook ({})", path.display()));
-    report(
-        true,
-        &if line_ok {
-            t!("ステータスライン", "the status line")
-        } else {
-            t!("ステータスラインはない（なくても動く）", "no status line (optional)")
-        },
-    );
-    if !hook_ok {
-        println!("{}", t!("  kwb claude setup で入れる", "  kwb claude setup adds it"));
+    let line = settings.pointer("/statusLine/command").and_then(Value::as_str);
+    let line_words = match line {
+        _ if line_ok => t!("ステータスライン", "the status line"),
+        Some(c) if ours(c, "line") => t!("ステータスラインが古い形", "the status line is in an old form"),
+        Some(_) => t!("ステータスラインは別のもの（それでよい）", "another status line is set (fine)"),
+        None => t!("ステータスラインはない（なくても動く）", "no status line (optional)"),
+    };
+    let line_old = !line_ok && line.is_some_and(|c| ours(c, "line"));
+    report(!line_old, &line_words);
+    if !hook_ok || line_old {
+        println!("{}", t!("  kwb claude setup で入れる", "  kwb claude setup puts them in"));
     }
     let (_, broken) = crate::hook::Rules::load();
     let rules_ok = broken.is_none();
@@ -159,7 +185,7 @@ pub fn doctor() -> i32 {
             None => t!("フックの決まり: {}", "hook rules: {}", crate::hook::Rules::path().display()),
         },
     );
-    i32::from(!hook_ok || !rules_ok)
+    i32::from(!hook_ok || line_old || !rules_ok)
 }
 
 #[cfg(test)]
@@ -189,6 +215,16 @@ mod tests {
         assert_eq!(new["statusLine"]["command"], "[ -x \"/b/kwb-claude\" ] && \"/b/kwb-claude\" line || true");
         // Once in, again changes nothing.
         assert_eq!(with_ours(new.clone(), "/b/kwb-claude").0, new);
+        assert_eq!(present(&new, "/b/kwb-claude"), (true, true));
+    }
+
+    #[test]
+    fn only_our_own_commands_count_as_ours() {
+        assert!(ours("[ -x \"$HOME/.cargo/bin/kwb\" ] && \"$HOME/.cargo/bin/kwb\" hook || true", "hook"));
+        assert!(ours("kwb line", "line"));
+        assert!(ours("[ -x \"/b/kwb-claude\" ] && \"/b/kwb-claude\" line || true", "line"));
+        assert!(!ours("my-status.sh; kwb status | head -1; echo line", "line"));
+        assert!(!ours("git hook-runner kwb", "hook"));
     }
 
     #[test]

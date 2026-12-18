@@ -28,6 +28,17 @@ fn main() {
     let code = match args.get(1).and_then(|a| a.to_str()) {
         Some("__shim") => shim::main(&args[2..]),
         Some("__unserve") => cli::unserve(&args[2..]),
+        // Names of before the integrations moved out, still found in holders' release commands,
+        // queued jobs and Claude Code settings: passed on to the integration.
+        Some(old @ ("__comfy" | "__comfy-free" | "hook" | "line")) => {
+            let (name, what) = match old {
+                "__comfy" => ("comfy", "__run"),
+                "__comfy-free" => ("comfy", "__free"),
+                other => ("claude", other),
+            };
+            let words = [name.into(), what.into()].into_iter().chain(args[2..].iter().cloned()).collect();
+            cli::external(words)
+        }
         _ => cli::main(args),
     };
     std::process::exit(code);

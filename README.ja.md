@@ -240,7 +240,6 @@ cargo build --release --manifest-path \\wsl.localhost\Ubuntu\home\<you>\kawariba
 ```bash
 cargo test
 cargo build && python3 -m unittest tests.test_daemon
-KAWARIBANKO_LANG=en python3 -m unittest tests.test_daemon
 node --test crates/widget/tests/*.test.js
 ```
 
