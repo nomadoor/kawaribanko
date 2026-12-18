@@ -17,8 +17,6 @@ pub enum GpuState {
     Outside,
     /// It cannot be read (nvidia-smi failed or hangs); nothing new starts.
     Unmeasurable,
-    /// One of our jobs just ended; waiting for quiet readings before the next start.
-    Settling,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -63,6 +61,12 @@ pub struct JobView {
     pub reason: Option<String>,
     pub log: Option<String>,
     pub estimate: Estimate,
+    /// When the command itself ended while what it started still runs (epoch seconds).
+    #[serde(default)]
+    pub main_ended: Option<f64>,
+    /// What it left running then: "pid command" each.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +103,18 @@ pub struct Status {
     pub running: Vec<RunningJob>,
     pub queue: Vec<QueuedJob>,
     pub recent: Vec<JobView>,
+    /// Servers started with `kwb serve` that are up: holders, out of the queue.
+    #[serde(default)]
+    pub serving: Vec<JobView>,
+    /// The daemon's own version and process, so a client can tell an old daemon left running.
+    #[serde(default)]
+    pub daemon: Option<DaemonInfo>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DaemonInfo {
+    pub version: String,
+    pub pid: u32,
 }
 
 /// One job in full (`GET /jobs/ID`), without its environment or token.
@@ -122,6 +138,19 @@ pub struct JobDetail {
     pub cancel: i64,
     pub log: Option<String>,
     pub reason: Option<String>,
+    /// For `kwb serve`: the holder name of the server.
+    #[serde(default)]
+    pub serve: Option<String>,
+    /// MiB the card still held more after the job than at its lowest while it ran, when that
+    /// was a lot: something the job started kept its memory.
+    #[serde(default)]
+    pub vram_left: Option<i64>,
+    /// When the command itself ended while what it started still runs (epoch seconds).
+    #[serde(default)]
+    pub main_ended: Option<f64>,
+    /// What it left running then: "pid command" each.
+    #[serde(default)]
+    pub left: Vec<String>,
 }
 
 /// A process connected to the GPU that is not one of the window's jobs.
@@ -137,16 +166,22 @@ pub struct GpuUser {
 pub const ACTIVE: [&str; 3] = ["queued", "starting", "running"];
 
 /// The states in words, for people.
-pub fn state_words(state: &str) -> &str {
-    match state {
-        "queued" => "待っている",
-        "starting" => "始めるところ",
-        "running" => "走っている",
-        "done" => "成功した",
-        "failed" => "失敗した",
-        "cancelled" => "取り消された",
-        "lost" => "結果が分からないまま終わった",
-        other => other,
+pub fn state_words(state: &str, ja: bool) -> &str {
+    let (j, e) = match state {
+        "queued" => ("待っている", "waiting"),
+        "starting" => ("始めるところ", "starting"),
+        "running" => ("走っている", "running"),
+        "serving" => ("居座っている", "up as a holder"),
+        "done" => ("成功した", "succeeded"),
+        "failed" => ("失敗した", "failed"),
+        "cancelled" => ("取り消された", "cancelled"),
+        "lost" => ("結果が分からないまま終わった", "ended with no result known"),
+        other => (other, other),
+    };
+    if ja {
+        j
+    } else {
+        e
     }
 }
 
@@ -172,6 +207,8 @@ mod tests {
                 reason: None,
                 log: None,
                 estimate: Estimate::unknown(),
+                main_ended: None,
+                left: Vec::new(),
             },
             starts_in: None,
             starts_in_unknown_because: None,

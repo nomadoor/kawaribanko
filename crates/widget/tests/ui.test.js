@@ -1,7 +1,7 @@
 // The page's pure parts: `node --test crates/widget/tests/*.test.js`.
 const test = require('node:test');
 const assert = require('node:assert');
-const { fmt, nameOf, iconFor, groups, moveOrder, lanesOf, summaryOf } = require('../ui/app.js');
+const { WORDS, setLang, fmt, nameOf, iconFor, groups, moveOrder, lanesOf, summaryOf } = require('../ui/app.js');
 
 const job = (id, label, seconds = 60, cmd = ['true']) => ({ id, label, cmd, estimate: { seconds } });
 
@@ -57,6 +57,7 @@ const status = (over = {}) => ({
 const running = (id, label, elapsed, remaining, estimate) => ({ ...job(id, label, estimate), elapsed, remaining });
 
 test('one quiet lane says why nothing runs, and unknown counts are not zero', () => {
+  setLang('ja');
   assert.strictEqual(lanesOf(null, null)[0].name, '接続中…');
   assert.strictEqual(summaryOf(null, null).wait, null);
   assert.strictEqual(lanesOf(status(), '窓口に届かない')[0].name, '窓口に届かない');
@@ -65,10 +66,10 @@ test('one quiet lane says why nothing runs, and unknown counts are not zero', ()
   assert.deepStrictEqual(summaryOf(status({ hold: true, queue: [job(1, 'a')] }), null).paused, true);
   assert.strictEqual(lanesOf(status({ ready: false }), null)[0].name, '記録を照合中…');
   assert.strictEqual(lanesOf(status({ gpu: { state: 'outside' } }), null)[0].icon, 'warn');
-  assert.strictEqual(lanesOf(status({ gpu: { state: 'settling' } }), null)[0].icon, 'idle');
 });
 
 test('folded, the header still says why nothing may run, but not that all is quiet', () => {
+  setLang('ja');
   assert.strictEqual(summaryOf(status({ gpu: { state: 'outside' } }), null).why, '窓口の外で使用中');
   assert.strictEqual(summaryOf(status({ gpu: { state: 'unmeasurable' } }), null).why, 'GPUが測れない');
   assert.strictEqual(summaryOf(status(), null).why, null);
@@ -86,4 +87,20 @@ test('every running job has its own lane, and one past its estimate keeps a full
   const first = summaryOf(s, null).soonest;
   assert.deepStrictEqual([first.icon, first.seconds, first.fill, first.pc], ['unknown', 90, 25, null]);
   assert.strictEqual(summaryOf(s, null).run, 2);
+});
+
+test('English has every word Japanese has, and the lanes speak it', () => {
+  assert.deepStrictEqual(Object.keys(WORDS.en).sort(), Object.keys(WORDS.ja).sort());
+  for (const w of Object.values(WORDS.en)) assert.ok(w && !/[\u3040-\u30ff\u4e00-\u9fff]/.test(w), w);
+  setLang('en');
+  assert.strictEqual(lanesOf(null, null)[0].name, 'Connecting…');
+  assert.strictEqual(lanesOf(status({ hold: true }), null)[0].name, 'Paused');
+  assert.strictEqual(summaryOf(status({ gpu: { state: 'outside' } }), null).why, 'In use outside the queue');
+  setLang('ja');
+});
+
+test('the page holds no Japanese of its own, only keys that both languages have', () => {
+  const html = require('node:fs').readFileSync(require('node:path').join(__dirname, '../ui/index.html'), 'utf8');
+  assert.ok(!/[぀-ヿ一-鿿]/.test(html));
+  for (const [, key] of html.matchAll(/data-t(?:-label)?="([^"]+)"/g)) assert.ok(WORDS.ja[key] && WORDS.en[key], key);
 });

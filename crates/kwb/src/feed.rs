@@ -10,6 +10,7 @@
 //! in `ids`, in that order, in front of `before` (to the end when null).
 //! It ends when the widget closes its side.
 
+use kawaribanko_client::t;
 use std::io::BufRead;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc};
@@ -35,11 +36,12 @@ fn ask(method: &str, path: &str, body: Option<&Value>) -> Result<Value, String> 
         data.as_deref(),
         Duration::from_secs(5),
     )
-    .map_err(|e| format!("窓口に届かない: {e}"))?;
-    let v: Value = serde_json::from_slice(&r.body).map_err(|e| format!("窓口の返事が読めない: {e}"))?;
+    .map_err(|e| t!("窓口に届かない: {e}", "the queue does not answer: {e}"))?;
+    let v: Value = serde_json::from_slice(&r.body)
+        .map_err(|e| t!("窓口の返事が読めない: {e}", "cannot read the queue's answer: {e}"))?;
     if r.status != 200 {
         let why = v.get("error").and_then(Value::as_str).unwrap_or("");
-        return Err(format!("窓口が {} を返した: {why}", r.status));
+        return Err(t!("窓口が {} を返した: {why}", "the queue answered {}: {why}", r.status));
     }
     Ok(v)
 }

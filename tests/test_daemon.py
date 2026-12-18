@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KWB = os.environ.get("KWB") or str(ROOT / "target" / "debug" / "kwb")
+# The messages these tests look for are the Japanese ones; EnglishTest checks the English.
+os.environ["KAWARIBANKO_LANG"] = "ja"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -126,8 +128,11 @@ class DaemonTest(unittest.TestCase):
 
     def tearDown(self):
         try:
-            for j in (self.d.get("/status") or {}).get("running", []):
+            status = self.d.get("/status") or {}
+            for j in status.get("running", []) + status.get("serving", []):
                 self.d.post(f"/jobs/{j['id']}/cancel", {"force": True})
+            # A server let go here must be gone before its daemon is.
+            until(lambda: not any((self.d.get("/status") or {}).get(k) for k in ("running", "serving")))
         finally:
             if self.d.proc and self.d.proc.poll() is None:
                 self.d.kill()  # never leave a daemon behind, even when the test broke
@@ -166,6 +171,26 @@ class DaemonTest(unittest.TestCase):
         self.assertIsNone(self.d.get("/status")["queue"][0]["starts_in"])  # not "0 seconds"
         self.gpu.write_text("0,500,24564")
         until(lambda: self.state(a) == "done")
+
+    def test_work_a_job_leaves_running_holds_the_next(self):
+        # It only followed work that goes on elsewhere (a container): the card stays busy.
+        a = self.d.submit(["sh", "-c", f"sleep 0.3; echo 90,500,24564 > {self.gpu}"])
+        b = self.d.submit(["true"])
+        until(lambda: self.state(a) == "done")
+        time.sleep(0.5)
+        self.assertEqual(self.state(b), "queued")
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(b) == "done")
+
+    def test_memory_a_job_leaves_held_is_told(self):
+        a = self.d.submit(["sh", "-c", f"sleep 0.4; echo 0,16000,24564 > {self.gpu}; sleep 0.3"])
+        until(lambda: self.state(a) == "done")
+        self.assertGreaterEqual(self.d.job(a)["vram_left"], 15000)
+        self.assertIn("増えたまま", self.kwb("show", str(a)).stdout)
+        self.gpu.write_text("0,500,24564")
+        b = self.d.submit(["sleep", "0.3"])
+        until(lambda: self.state(b) == "done")
+        self.assertIsNone(self.d.job(b)["vram_left"])
 
     def test_unreadable_gpu_keeps_jobs_waiting(self):
         self.gpu.write_text("none")
@@ -408,6 +433,12 @@ class DaemonTest(unittest.TestCase):
     def kwb(self, *args, timeout=15):
         return subprocess.run([KWB, *args], env=self.d.env(),
                               capture_output=True, text=True, timeout=timeout, stdin=subprocess.DEVNULL)
+
+    def test_a_forced_stop_kills_a_loop_that_keeps_starting_children(self):
+        a = self.d.submit(["sh", "-c", "trap '' TERM; while :; do sleep 0.2; done"])
+        until(lambda: self.state(a) == "running")
+        self.d.post(f"/jobs/{a}/cancel", {"force": True})
+        until(lambda: self.state(a) == "cancelled")
 
     def test_wait_returns_the_jobs_exit_code_or_75_while_it_still_runs(self):
         a = self.d.submit(["sh", "-c", "sleep 2.5; exit 4"])
@@ -690,6 +721,23 @@ class DaemonTest(unittest.TestCase):
         self.assertEqual(cli.wait(timeout=10), 130)
 
 
+    def test_a_first_run_gets_its_time_left_from_the_progress_it_prints(self):
+        # No earlier run of this kind: the time left comes from the pace of its own "n/m".
+        j = self.d.submit(["sh", "-c", 'echo loading; sleep 0.5; for i in 1 2 3 4 5 6 7 8 9 10; do echo "step $i/10"; sleep 0.4; done'],
+                          key="never-seen")
+
+        def running():
+            r = [x for x in self.d.get("/status")["running"] if x["id"] == j]
+            return r[0] if r else None
+
+        until(lambda: running() is not None)
+        self.assertIsNone(running()["remaining"])  # loading, nothing to go by yet
+        until(lambda: (running() or {}).get("remaining") is not None, timeout=5)
+        left = running()["remaining"]
+        self.assertGreater(left, 0.5)
+        self.assertLess(left, 5.0)
+
+
 class QuietDoorsTest(unittest.TestCase):
     def test_no_tcp_door_unless_asked_and_a_hung_gpu_reads_as_unmeasurable(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -867,7 +915,8 @@ class FakeComfy:
 
 
 class ComfyTest(unittest.TestCase):
-    """`kwb comfy`: one generation, sent once, watched until it is over, then the models down."""
+    """`kwb comfy`: one generation, sent once, watched until it is over. The models stay loaded
+    until a job that does not go through that ComfyUI is about to start."""
     tearDown, state, kwb = DaemonTest.tearDown, DaemonTest.state, DaemonTest.kwb
 
     def setUp(self):
@@ -878,7 +927,7 @@ class ComfyTest(unittest.TestCase):
     def comfy(self, fake, *args, timeout=30):
         return self.kwb("comfy", str(self.wf), "--port", str(fake.port), *args, timeout=timeout)
 
-    def test_a_generation_is_one_job_and_the_models_are_unloaded_after(self):
+    def test_a_generation_is_one_job_and_the_models_stay_loaded(self):
         self.gpu.write_text("0,9000,24564")
         fake = FakeComfy(self.gpu)
         try:
@@ -888,13 +937,13 @@ class ComfyTest(unittest.TestCase):
             self.assertEqual(len(sent), 1)
             mark = sent[0][2]["extra_data"]["kawaribanko"]
             self.assertTrue(mark.startswith("kawaribanko-"))
-            self.assertEqual(len(fake.posts("/free")), 1)
+            self.assertEqual(fake.posts("/free"), [])
             job = self.d.get("/status")["recent"][0]
             self.assertEqual(job["label"], "ComfyUI 立ち絵")
             log = (self.d.home / "logs" / f"{job['id']}.log").read_text()
             self.assertIn(mark, log.split("prompt_id")[0])  # the mark is written before the send
             self.assertIn("output/a.png", log)
-            self.assertIn("モデルを下ろした", log)
+            self.assertIn(f"ComfyUI 127.0.0.1:{fake.port}", self.d.get("/holders"))
         finally:
             fake.close()
 
@@ -917,11 +966,54 @@ class ComfyTest(unittest.TestCase):
         finally:
             fake.close()
 
-    def test_models_stay_loaded_while_someone_else_waits_on_the_port(self):
+    def run_after(self, fake):
+        """A generation, then a job that does not go through ComfyUI. Returns the job's log."""
+        self.assertEqual(self.comfy(fake).returncode, 0)
+        out = self.kwb("run", "--", "echo", "the render")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        job = self.d.get("/status")["recent"][0]
+        return (self.d.home / "logs" / f"{job['id']}.log").read_text()
+
+    def test_the_models_go_down_before_a_job_that_does_not_use_them(self):
+        self.gpu.write_text("0,9000,24564")
         fake = FakeComfy(self.gpu)
-        fake.others = [[5, "theirs", {}, {}, []]]
+        try:
+            log = self.run_after(fake)
+            self.assertEqual(len(fake.posts("/free")), 1)
+            self.assertLess(log.index("モデルを下ろした"), log.index("the render"))
+        finally:
+            fake.close()
+
+    def test_a_comfy_with_nothing_loaded_is_not_waited_for(self):
+        self.gpu.write_text("0,500,24564")
+        fake = FakeComfy(self.gpu)
+        fake.on_free = lambda: None  # nothing to let go: VRAM stays where it is
+        try:
+            began_comfy = time.monotonic()
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            began = time.monotonic()
+            out = self.kwb("run", "--", "echo", "the render")
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertLess(time.monotonic() - began, 8, began - began_comfy)
+        finally:
+            fake.close()
+
+    def test_the_next_generation_on_the_same_comfy_keeps_the_models(self):
+        fake = FakeComfy(self.gpu)
         try:
             self.assertEqual(self.comfy(fake).returncode, 0)
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            self.assertEqual(fake.posts("/free"), [])
+        finally:
+            fake.close()
+
+    def test_models_stay_loaded_while_someone_else_waits_on_the_port(self):
+        fake = FakeComfy(self.gpu)
+        try:
+            self.assertEqual(self.comfy(fake).returncode, 0)
+            fake.others = [[5, "theirs", {}, {}, []]]
+            out = self.kwb("run", "--", "true")
+            self.assertEqual(out.returncode, 0, out.stderr)
             self.assertEqual(fake.posts("/free"), [])
         finally:
             fake.close()
@@ -988,13 +1080,337 @@ class ComfyTest(unittest.TestCase):
         fake.on_free = lambda: fake.others.append([7, "theirs", {}, {}, []])
         try:
             began = time.monotonic()
-            self.assertEqual(self.comfy(fake).returncode, 0)
-            self.assertLess(time.monotonic() - began, 10)
-            job = self.d.get("/status")["recent"][0]
-            log = (self.d.home / "logs" / f"{job['id']}.log").read_text()
+            log = self.run_after(fake)
+            self.assertLess(time.monotonic() - began, 15)
             self.assertIn("ほかの生成が来た", log)
         finally:
             fake.close()
+
+    def test_a_comfy_that_is_gone_does_not_stop_the_next_job(self):
+        fake = FakeComfy(self.gpu)
+        self.assertEqual(self.comfy(fake).returncode, 0)
+        fake.close()
+        out = self.kwb("run", "--", "echo", "still runs")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+
+class HolderTest(unittest.TestCase):
+    """`kwb holder`: anything that keeps the GPU loaded is let go before a job that does not use it."""
+    tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.mark = Path(self.tmp.name) / "released"
+        out = self.kwb("holder", "models", "--", "sh", "-c", f"echo let go >> {self.mark}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def released(self):
+        return self.mark.read_text().count("let go") if self.mark.exists() else 0
+
+    def test_a_job_lets_the_holders_go_first(self):
+        out = self.kwb("run", "--", "sh", "-c", f"cat {self.mark}")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("let go", out.stdout)  # done before the command, which read it
+        self.assertIn("models を下ろす", out.stdout)
+
+    def test_a_job_that_uses_the_holder_keeps_it(self):
+        self.assertEqual(self.kwb("run", "--uses", "models", "--", "true").returncode, 0)
+        self.assertEqual(self.released(), 0)
+
+    def test_holders_are_listed_and_taken_away(self):
+        self.assertIn("models\tsh -c", self.kwb("holder").stdout)
+        self.assertEqual(self.kwb("holder", "models", "--remove").returncode, 0)
+        self.assertEqual(self.kwb("run", "--", "true").returncode, 0)
+        self.assertEqual(self.released(), 0)
+
+    def test_a_release_that_fails_or_hangs_does_not_stop_the_job(self):
+        self.kwb("holder", "models", "--", "false")
+        out = self.kwb("run", "--", "echo", "ran")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("ran", out.stdout)
+
+    def test_what_a_release_leaves_behind_does_not_hold_the_job(self):
+        self.kwb("holder", "models", "--", "sh", "-c", "sleep 300 & exit 0")
+        began = time.time()
+        out = self.kwb("run", "--", "echo", "ran")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertLess(time.time() - began, 20)
+
+    def test_a_holder_a_running_light_job_uses_is_kept(self):
+        first = self.d.submit(["sleep", "30"], light=True, uses="models")
+        until(lambda: self.d.job(first)["state"] == "running")
+        second = self.d.submit(["true"], light=True)
+        until(lambda: self.d.job(second)["state"] == "done")
+        self.assertEqual(self.released(), 0)
+
+    def test_the_tcp_door_cannot_set_a_holder(self):
+        r = self.d.call("POST", "/holders", {"name": "x", "release": ["true"]}, tcp=True)
+        self.assertEqual(r, {"http_status": 403})
+
+
+class StreamTest(unittest.TestCase):
+    """The GPU read the way it is on the PC: one nvidia-smi left running, printing a line each
+    tick (a fake one on PATH), not the file the other tests read whenever they like."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.gpu = tmp / "gpu"
+        self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+        bin_dir = tmp / "bin"
+        bin_dir.mkdir()
+        smi = bin_dir / "nvidia-smi"
+        smi.write_text('#!/bin/sh\nms=1000; prev=""\n'
+                       'for a in "$@"; do [ "$prev" = "-lms" ] && ms=$a; prev=$a; done\n'
+                       'while :; do cat "$FAKE_SMI_FILE"; sleep "$(awk "BEGIN{print $ms/1000}")"; done\n')
+        smi.chmod(0o755)
+        self.d = Daemon(tmp / "home", free_port(), self.gpu, tmp / "lock")
+        base = self.d.env(KAWARIBANKO_TICK="0.2", FAKE_SMI_FILE=str(self.gpu),
+                          PATH=f"{bin_dir}:{os.environ['PATH']}")
+        base.pop("KAWARIBANKO_FAKE_GPU")
+        self.d.env = lambda **extra: base | extra
+        self.d.start()
+        until(lambda: self.d.get("/status")["gpu"]["state"] == "free", timeout=20)
+
+    def test_memory_a_job_leaves_held_is_told(self):
+        for n in range(3):  # at different moments within a tick
+            self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+            time.sleep(0.5 + 0.07 * n)
+            a = self.d.submit(["sh", "-c", f"sleep 0.6; {self.put('0, 16000, 24564, 10.0, 300.0')}; "
+                                           f"sleep 0.{n + 1}"])
+            until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+            self.assertGreaterEqual(self.d.job(a)["vram_left"] or 0, 15000, f"try {n}")
+
+    def put(self, line):
+        """A shell command that changes the reading at once: the fake nvidia-smi never reads a
+        half-written file."""
+        return f"echo '{line}' > {self.gpu}.new && mv {self.gpu}.new {self.gpu}"
+
+    def test_memory_a_job_takes_at_once_and_leaves_held_is_told(self):
+        a = self.d.submit(["sh", "-c", f"{self.put('0, 16000, 24564, 10.0, 300.0')}; sleep 0.5"])
+        until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+        self.assertGreaterEqual(self.d.job(a)["vram_left"] or 0, 15000)
+
+    def test_work_a_job_leaves_running_holds_the_next(self):
+        a = self.d.submit(["sh", "-c", f"sleep 0.6; {self.put('90, 500, 24564, 200.0, 300.0')}"])
+        b = self.d.submit(["true"])
+        until(lambda: self.d.job(a)["state"] == "done", timeout=20)
+        time.sleep(1.0)
+        self.assertEqual(self.d.job(b)["state"], "queued")
+        self.gpu.write_text("0, 500, 24564, 10.0, 300.0\n")
+        until(lambda: self.d.job(b)["state"] == "done", timeout=30)
+
+
+class LeftTest(unittest.TestCase):
+    """A command that ends while what it started runs on: shown, and let go once the GPU is quiet."""
+    tearDown, state = DaemonTest.tearDown, DaemonTest.state
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        tmp = Path(self.tmp.name)
+        self.gpu = tmp / "gpu"
+        self.gpu.write_text("0,500,24564")
+        self.d = Daemon(tmp / "home", free_port(), self.gpu, tmp / "lock")
+        env = self.d.env
+
+        def with_quiet(**extra):
+            return env(KAWARIBANKO_LEFT_QUIET="1.5", **extra)
+        self.d.env = with_quiet
+        self.d.start()
+        until(lambda: self.d.get("/status")["gpu"]["state"] == "free")
+
+    def tearDown(self):
+        DaemonTest.tearDown(self)
+
+    def leave(self, seconds):
+        """A command that starts a process of its own in the background and ends at once."""
+        return self.d.submit(["sh", "-c", f"sleep {seconds} & exit 3"])
+
+    def test_it_is_shown_and_let_go_with_what_it_left_running(self):
+        self.gpu.write_text("90,500,24564")  # busy: not let go yet
+        a = self.leave(61.4826)
+        b = self.d.submit(["true"])
+        until(lambda: (self.d.get("/status")["running"] or [{}])[0].get("main_ended"))
+        r = self.d.get("/status")["running"][0]
+        self.assertEqual(r["id"], a)
+        self.assertTrue(any("sleep 61.4826" in p for p in r["left"]), r["left"])
+        self.assertTrue(any("sleep 61.4826" in p for p in self.d.job(a)["left"]))
+        time.sleep(2.5)
+        self.assertEqual(self.state(a), "running")  # the GPU is not quiet
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(a) == "failed", timeout=15)
+        job = self.d.job(a)
+        self.assertEqual(job["exit_code"], 3)  # the command's own
+        self.assertIn("置いて順番を返した", job["reason"])
+        self.assertLess(job["ended_at"] - job["started_at"], 2.0)  # timed to the command's end
+        until(lambda: self.state(b) == "done")
+        pid = int(next(p for p in r["left"] if "sleep 61.4826" in p).split()[0])
+        self.assertIn("sleep 61.4826", job["reason"])
+        os.kill(pid, 0)  # left running, not stopped
+        os.kill(pid, 9)
+
+    def test_what_works_on_the_cpu_keeps_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do :; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
+
+    def test_short_children_one_after_another_keep_the_turn(self):
+        a = self.d.submit(["sh", "-c", "(while :; do timeout 0.4 sh -c 'while :; do :; done'; done) & exit 0"])
+        until(lambda: self.d.job(a)["main_ended"])
+        time.sleep(4)
+        self.assertEqual(self.state(a), "running")  # tearDown stops it
+
+    def test_a_command_that_ends_with_nothing_left_shows_nothing(self):
+        a = self.d.submit(["sh", "-c", "sleep 0.5"])
+        until(lambda: self.state(a) == "done")
+        self.assertIsNone(self.d.job(a)["main_ended"])
+
+class ServeTest(unittest.TestCase):
+    """`kwb serve`: a server comes up in turn, gives the turn back once ready and is a holder."""
+    tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.up = Path(self.tmp.name) / "up"
+
+    def serve(self, name="tts", ready=None, cmd=("sleep", "300")):
+        return self.d.submit(list(cmd), serve=name, ready=ready)
+
+    def state(self, job_id):
+        return self.d.job(job_id)["state"]
+
+    def test_it_holds_the_turn_until_ready_and_is_let_go_before_another_job(self):
+        s = self.serve(ready=f"test -f {self.up}")
+        b = self.d.submit(["true"])
+        until(lambda: self.state(s) == "running")
+        time.sleep(0.6)
+        self.assertEqual(self.state(b), "queued")  # still coming up
+        self.up.touch()
+        until(lambda: self.state(b) == "done", timeout=20)
+        self.assertEqual(self.state(s), "done")  # stopped to make room: its normal end
+        self.assertNotIn("tts", self.d.get("/holders"))
+        self.assertIn("tts を下ろす", Path(self.d.job(b)["log"]).read_text())
+
+    def test_a_job_through_it_keeps_it(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        self.assertIn("tts", self.d.get("/holders"))
+        self.assertEqual([j["id"] for j in self.d.get("/status")["serving"]], [s])
+        b = self.d.submit(["true"], uses="tts")
+        until(lambda: self.state(b) == "done")
+        self.assertEqual(self.state(s), "serving")
+
+    def test_a_server_that_ends_is_no_longer_a_holder(self):
+        s = self.serve(cmd=("sleep", "0.8"))
+        until(lambda: self.state(s) == "serving")
+        until(lambda: self.state(s) == "done")
+        self.assertNotIn("tts", self.d.get("/holders"))
+
+    def test_comfy_through_a_server_not_up_yet_drops_the_old_registration(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "true")
+        self.d.submit(["sleep", "3"])
+        self.serve(name="comfy", cmd=("true",))  # queued behind the job above; nothing left after
+        wf = Path(self.tmp.name) / "wf.json"
+        wf.write_text("{}")
+        self.kwb("comfy", str(wf), "--port", "8188", "--uses", "comfy", "--detach")
+        self.assertNotIn("ComfyUI 127.0.0.1:8188", self.d.get("/holders"))
+
+    def test_comfy_through_a_name_not_a_server_keeps_the_registration(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "true")
+        wf = Path(self.tmp.name) / "wf.json"
+        wf.write_text("{}")
+        self.kwb("comfy", str(wf), "--port", "8188", "--uses", "typo", "--detach")
+        self.assertIn("ComfyUI 127.0.0.1:8188", self.d.get("/holders"))
+
+    def test_one_server_per_name(self):
+        self.serve()
+        r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="tts"))
+        self.assertEqual(r, {"http_status": 400})
+        self.kwb("holder", "models", "--", "true")
+        r = self.d.post("/jobs", dict(cmd=["sleep", "1"], cwd="/tmp", serve="models"))
+        self.assertEqual(r, {"http_status": 400})  # not taken over from the one who registered it
+
+    def test_a_server_a_script_puts_in_the_background_still_comes_up(self):
+        s = self.serve(ready=f"test -f {self.up}", cmd=("sh", "-c", "sleep 300 & exit 0"))
+        until(lambda: self.state(s) == "running")
+        time.sleep(0.3)
+        self.up.touch()
+        until(lambda: self.state(s) == "serving")
+
+    def test_what_comes_after_a_server_starts_once_it_is_up(self):
+        s = self.serve()
+        b = self.d.submit(["true"], uses="tts", after=s)
+        until(lambda: self.state(b) == "done")
+        self.assertEqual(self.state(s), "serving")
+
+    def test_one_that_never_comes_up_has_failed_whatever_it_returned(self):
+        s = self.serve(ready="false", cmd=("sh", "-c", "sleep 1 & exit 0"))
+        b = self.d.submit(["true"], after=s)
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
+        self.assertEqual(self.state(s), "failed")
+        self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+        self.assertEqual(self.d.job(s)["exit_code"], 1)  # failed: not the 0 its script returned
+        until(lambda: self.state(b) != "queued")
+        self.assertNotEqual(self.state(b), "done")
+
+    def test_a_check_that_passes_after_the_server_failed_does_not_make_it_ready(self):
+        # Another server on the port would answer; this one has already failed.
+        s = self.serve(ready="sleep 0.5", cmd=("false",))
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=20)
+        self.assertEqual(self.state(s), "failed")
+        self.assertIn("準備ができる前に終わった", self.d.job(s)["reason"])
+
+    def test_a_command_that_fails_leaving_a_server_behind_has_it_stopped(self):
+        s = self.serve(ready="false", cmd=("sh", "-c", "sleep 300 & exit 1"))
+        until(lambda: self.state(s) not in ("queued", "running"), timeout=10)
+        self.assertEqual(self.state(s), "failed")
+
+    def test_a_server_let_go_ended_well(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        b = self.d.submit(["true"])
+        until(lambda: self.state(b) == "done", timeout=20)
+        self.assertEqual((self.state(s), self.d.job(s)["exit_code"]), ("done", 0))
+
+    def test_its_name_cannot_be_changed_or_taken_away_as_a_holder(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        for release in (None, ["true"]):
+            r = self.d.post("/holders", {"name": "tts", "release": release})
+            self.assertEqual(r.get("http_status"), 400, r)
+        self.assertIn("__unserve", self.d.get("/holders")["tts"])
+
+    def test_one_stopped_while_coming_up_is_cancelled_not_served(self):
+        s = self.serve(ready=f"test -f {self.up}")
+        until(lambda: self.state(s) == "running")
+        self.d.post(f"/jobs/{s}/cancel")
+        until(lambda: self.state(s) == "cancelled")
+        self.assertNotIn("tts", self.d.get("/holders"))
+
+    def test_the_next_one_is_estimated_by_the_time_to_come_up(self):
+        s = self.serve()
+        until(lambda: self.state(s) == "serving")
+        time.sleep(2)
+        self.d.post(f"/jobs/{s}/cancel")
+        until(lambda: self.state(s) == "done")
+        self.d.post("/hold")
+        self.serve()
+        estimate = self.d.get("/status")["queue"][0]["estimate"]
+        self.assertEqual(estimate["source"], "history")
+        self.assertLess(estimate["seconds"], 1.5)
+
+    def test_the_command_returns_once_it_is_up(self):
+        cli = subprocess.Popen([KWB, "serve", "tts", "--ready", f"test -f {self.up}", "--", "sleep", "300"],
+                               env=self.d.env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True)
+        time.sleep(1.0)
+        self.assertIsNone(cli.poll())
+        self.up.touch()
+        out, err = cli.communicate(timeout=15)
+        self.assertEqual(cli.returncode, 0, err)
+        self.assertIn("tts が起きた", err)
 
 
 def windows_processes(marker, name="PING.EXE"):
@@ -1010,14 +1426,19 @@ def windows_processes(marker, name="PING.EXE"):
 
 
 class HookTest(unittest.TestCase):
-    """`kwb hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
+    """`kwb agents hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
     tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
 
     def setUp(self):
         DaemonTest.setUp(self)
 
-    def hook(self, command, tool="Bash"):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+    def hook(self, command, tool="Bash", rules=None):
+        env = self.d.env()
+        if rules is not None:
+            path = Path(self.d.home) / "hook.toml"
+            path.write_text(rules)
+            env["KAWARIBANKO_HOOK_RULES"] = str(path)
+        out = subprocess.run([KWB, "agents", "hook"], env=env, capture_output=True, text=True, timeout=10,
                              input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}))
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout.strip() else None
@@ -1034,7 +1455,7 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.hook("blender -b a.blend -f 1", tool="Write"))
 
     def test_input_it_cannot_read_passes(self):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+        out = subprocess.run([KWB, "agents", "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
                              input="not json")
         self.assertEqual((out.returncode, out.stdout), (0, ""))
 
@@ -1042,6 +1463,133 @@ class HookTest(unittest.TestCase):
         self.d.kill()
         self.d.proc.wait()
         self.assertIsNone(self.hook("python train.py"))
+
+    def test_antigravity_gets_its_own_shape_of_answer(self):
+        def ask(command):
+            out = subprocess.run([KWB, "agents", "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+                                 input=json.dumps({"toolCall": {"id": "t", "name": "run_command",
+                                                                "args": {"CommandLine": command}}}))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return json.loads(out.stdout)
+        refused = ask("blender -b a.blend -f 1")
+        self.assertEqual(refused["decision"], "deny")
+        self.assertIn("kwb run", refused["reason"])
+        self.assertEqual(ask("ls -la"), {})
+
+    def test_the_old_name_kwb_hook_still_works(self):
+        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+                             input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "blender -b a.blend -f 1"}}))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('"deny"', out.stdout)
+
+    def test_the_owners_rules_add_to_the_ones_that_come_with_it(self):
+        mine = '[[rule]]\nwhat = "upscale"\nprograms = ["realesrgan"]\nflags = ["-i"]\n'
+        self.assertIn("upscale", self.hook("realesrgan -i a.png -o b.png", rules=mine)["permissionDecisionReason"])
+        self.assertIsNone(self.hook("realesrgan --list", rules=mine))
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules=mine))
+        only = "replace_defaults = true\n" + mine
+        self.assertIsNone(self.hook("blender -b a.blend -f 1", rules=only))
+
+    def test_a_broken_rules_file_keeps_the_ones_that_come_with_it_and_says_so(self):
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules="[[rule]\nnonsense"))
+        env = self.d.env()
+        env["KAWARIBANKO_HOOK_RULES"] = str(Path(self.d.home) / "hook.toml")
+        out = subprocess.run([KWB, "agents", "rules"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("hook.toml", out.stdout)
+        self.assertIn("blender", out.stdout)
+
+
+class EnglishTest(unittest.TestCase):
+    """Outside a Japanese locale, kwb speaks English, in the CLI and in the job's log."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+
+    def kwb(self, *args):
+        env = dict(self.d.env(), KAWARIBANKO_LANG="en")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=15)
+
+    def test_the_cli_and_the_log_speak_english(self):
+        self.assertIn("Wait for the turn", self.kwb("--help").stdout)
+        self.kwb("holder", "models", "--", "true")
+        out = self.kwb("run", "--", "echo", "hi")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("queued #1", out.stderr)
+        log = Path(self.d.job(1)["log"]).read_text()
+        self.assertIn("letting go models", log)
+        self.assertIn("#1 succeeded, exit code 0", self.kwb("show", "1").stdout)
+
+
+class SetupTest(unittest.TestCase):
+    """`kwb setup` and `kwb doctor`, with the integrations' own setup and doctor."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.config = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.config, True)
+
+    def kwb(self, *args):
+        # A HOME of its own: setup finds Codex and Antigravity by their folders there.
+        env = dict(self.d.env(), HOME=str(self.config / "home"), XDG_CONFIG_HOME=str(self.config),
+                   CLAUDE_CONFIG_DIR=str(self.config / "claude"))
+        env.pop("KAWARIBANKO_LANG")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_setup_writes_the_language_and_sets_up_claude_code(self):
+        out = self.kwb("setup", "--yes", "--lang", "en")
+        self.assertIn('lang = "en"', (self.config / "kawaribanko" / "config.toml").read_text())
+        settings = json.loads((self.config / "claude" / "settings.json").read_text())
+        hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("kwb-agents", hook)
+        self.assertIn("kwb-agents", settings["statusLine"]["command"])
+        self.assertIn("✓", out.stdout)
+        doctor = self.kwb("doctor")
+        self.assertIn("✓ Claude Code's hook", doctor.stdout)
+        again = self.kwb("setup", "--yes")
+        self.assertIn("set up already", again.stdout)
+
+    def test_setup_puts_the_hook_in_codex_and_antigravity_when_they_are_there(self):
+        home = self.config / "home"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        out = self.kwb("setup", "--yes", "--lang", "en")
+        codex = json.loads((home / ".codex" / "hooks.json").read_text())
+        self.assertIn("kwb-agents", codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("/hooks", out.stdout)
+        agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
+        self.assertEqual(agy["kawaribanko"]["PreToolUse"][0]["matcher"], "run_command")
+        self.assertIn("✓ Antigravity's hook", self.kwb("doctor").stdout)
+
+    def test_an_old_comfy_registration_is_fixed(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "/old/kwb", "__comfy-free", "--host", "127.0.0.1",
+                 "--port", "8188")
+        self.assertNotEqual(self.kwb("comfy", "doctor").returncode, 0)
+        self.assertEqual(self.kwb("comfy", "setup", "--yes").returncode, 0)
+        release = self.kwb("holder", "ComfyUI 127.0.0.1:8188").stdout.split()
+        self.assertTrue(release[0].endswith("kwb-comfy"), release)
+        self.assertEqual(release[1:], ["__free", "--host", "127.0.0.1", "--port", "8188"])
+
+
+class IntegrationTest(unittest.TestCase):
+    """`kwb NAME` runs the program kwb-NAME, as git does."""
+
+    def test_an_unknown_name_is_said_with_the_program_looked_for(self):
+        out = subprocess.run([KWB, "nosuch", "x"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("kwb-nosuch", out.stderr)
+
+    def test_the_integration_is_told_which_kwb_called_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "kwb-echo"
+            tool.write_text('#!/bin/sh\necho "$KWB" "$@"\n')
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            out = subprocess.run([KWB, "echo", "a", "b"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [str(Path(KWB).resolve()), "a", "b"])
 
 
 @unittest.skipUnless(shutil.which("kwb-winrun.exe") and os.path.exists("/mnt/c/Windows/System32/cmd.exe"),

@@ -8,12 +8,23 @@
 //! owner plays with by hand are not protected. Where power cannot be read, utilization decides.
 //!
 //! Stopping needs `stop_after` high samples in a row and going back needs `resume_after` quiet
-//! ones, so a short spike or gap does not flip the state. An unreadable sample is
-//! "unmeasurable", never zero.
+//! ones, so a short spike or gap does not flip the state. An unreadable sample is "unmeasurable",
+//! never zero.
+//!
+//! It judges only while no job of ours runs: under our own load nobody else can be told apart.
+//! When a job ends, the next one waits for a single reading begun after the job's processes were
+//! gone, and starts if that reading is quiet (the daemon checks this, not the detector). Work the
+//! job left running outside itself (a training in a container it only followed, a generation it
+//! sent to a server) shows there as power. The owner who wants the GPU by hand while the queue is
+//! busy holds the queue (the widget's pause) instead.
+//!
+//! The daemon keeps one `nvidia-smi` running that prints a reading every tick, instead of
+//! starting one each tick: each start opens the driver again.
 //!
 //! Inside WSL, `nvidia-smi` gives device totals but no process list; processes holding `/dev/dxg`
 //! are connected to the GPU (a hint, not proof of use), and Windows processes come from the
-//! Windows `nvidia-smi.exe`.
+//! Windows `nvidia-smi.exe`. On plain Linux, `nvidia-smi` lists the processes with a CUDA
+//! context itself.
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -96,6 +107,11 @@ pub fn output_within(program: &str, args: &[&str], limit: Duration) -> Option<St
 }
 
 /// Where a program is on PATH: the first match that is a file this user may run.
+/// Whether `dir/name` is a program this user may run.
+pub fn which_in_dir(dir: &Path, name: &str) -> bool {
+    which_in(name, dir.as_os_str()).is_some()
+}
+
 pub fn which(name: &str) -> Option<String> {
     which_in(name, &std::env::var_os("PATH")?)
 }
@@ -109,6 +125,70 @@ fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<String> {
     })
 }
 
+const QUERY: &str = "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit";
+
+pub fn smi() -> String {
+    which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into())
+}
+
+/// One `nvidia-smi` left running, printing a reading every `every`. Dropping it ends it.
+pub struct SampleStream {
+    child: std::process::Child,
+    lines: std::sync::mpsc::Receiver<String>,
+}
+
+impl SampleStream {
+    /// None with a fake GPU (tests read a file each tick) or when it cannot start.
+    pub fn start(every: Duration) -> Option<SampleStream> {
+        if std::env::var_os("KAWARIBANKO_FAKE_GPU").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        let ms = (every.as_millis() as u64).max(100).to_string();
+        let mut command = Command::new(smi());
+        command
+            .args([QUERY, "--format=csv,noheader,nounits", "-lms", &ms])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // It ends with the daemon (killed or stopped), not left printing forever.
+        // SAFETY: prctl is async-signal-safe. The sampling thread that starts it lives as long as
+        // the daemon.
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            command.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM as libc::c_ulong, 0, 0, 0);
+                Ok(())
+            });
+        }
+        let mut child = command.spawn().ok()?;
+        let out = child.stdout.take()?;
+        let (tx, lines) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::BufRead;
+            for line in std::io::BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Some(SampleStream { child, lines })
+    }
+
+    /// The next reading (None inside when it does not parse); None when nothing came within
+    /// `limit` (a driver stuck after sleep) or it ended. Then drop it and start another.
+    pub fn next(&self, limit: Duration) -> Option<Option<Sample>> {
+        self.lines.recv_timeout(limit).ok().map(|l| parse_sample(&l))
+    }
+}
+
+impl Drop for SampleStream {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
 pub fn read_sample() -> Option<Sample> {
     let text = match std::env::var_os("KAWARIBANKO_FAKE_GPU").filter(|v| !v.is_empty()) {
         Some(fake) => {
@@ -119,15 +199,7 @@ pub fn read_sample() -> Option<Sample> {
             text
         }
         None => {
-            let smi = which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into());
-            let out = output_within(
-                &smi,
-                &[
-                    "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit",
-                    "--format=csv,noheader,nounits",
-                ],
-                Duration::from_secs(5),
-            )?;
+            let out = output_within(&smi(), &[QUERY, "--format=csv,noheader,nounits"], Duration::from_secs(5))?;
             out.trim().lines().next()?.to_string()
         }
     };
@@ -160,21 +232,16 @@ pub struct OutsideDetector {
     pub state: GpuState,
     high_run: u32,
     quiet_run: u32,
-    /// Quiet samples are owed (at start, and after each job of ours).
-    need_quiet: bool,
 }
 
 impl OutsideDetector {
     pub fn new(high: i64, stop_after: u32, resume_after: u32) -> Self {
-        OutsideDetector {
-            high,
-            stop_after,
-            resume_after,
-            state: GpuState::Unmeasurable,
-            high_run: 0,
-            quiet_run: 0,
-            need_quiet: true,
-        }
+        OutsideDetector { high, stop_after, resume_after, state: GpuState::Unmeasurable, high_run: 0, quiet_run: 0 }
+    }
+
+    /// Below the line: nothing outside is working.
+    pub fn quiet(&self, sample: &Sample) -> bool {
+        sample.load() < self.high as f64
     }
 
     pub fn feed(&mut self, sample: Option<Sample>, ai_running: bool) -> GpuState {
@@ -189,7 +256,7 @@ impl OutsideDetector {
             self.high_run = 0;
             self.quiet_run = 0;
             if self.state == GpuState::Unmeasurable {
-                self.state = if self.need_quiet { GpuState::Settling } else { GpuState::Free };
+                self.state = GpuState::Free;
             }
             return self.state;
         }
@@ -204,21 +271,9 @@ impl OutsideDetector {
             self.high_run = 0;
             if self.state != GpuState::Free && self.quiet_run >= self.resume_after {
                 self.state = GpuState::Free;
-                self.need_quiet = false;
             }
         }
         self.state
-    }
-
-    /// Right after one of our jobs ends, wait for quiet samples before the next start, so that
-    /// the owner starting something at that moment is seen first.
-    pub fn job_ended(&mut self) {
-        if self.state != GpuState::Outside {
-            self.state = GpuState::Settling;
-        }
-        self.need_quiet = true;
-        self.high_run = 0;
-        self.quiet_run = 0;
     }
 }
 
@@ -226,6 +281,17 @@ impl OutsideDetector {
 pub fn gpu_users(own: &HashSet<i32>) -> Vec<GpuUser> {
     let me = std::process::id() as i32;
     let mut users = Vec::new();
+    if !Path::new("/dev/dxg").exists() {
+        // Plain Linux: the processes with a CUDA context, as nvidia-smi lists them. Not every
+        // process with /dev/nvidia* open: the desktop's own drawing has them open all day.
+        let out = output_within(&smi(), COMPUTE_APPS, Duration::from_secs(10)).unwrap_or_default();
+        for (pid, name) in compute_apps(&out, &[]) {
+            if pid != i64::from(me) && !i32::try_from(pid).is_ok_and(|p| own.contains(&p)) {
+                users.push(GpuUser { place: "linux".into(), pid, name });
+            }
+        }
+        return users;
+    }
     for pid in crate::procs::all_pids() {
         if own.contains(&pid) || pid == me {
             continue;
@@ -240,30 +306,46 @@ pub fn gpu_users(own: &HashSet<i32>) -> Vec<GpuUser> {
         }
     }
     if Path::new(WINDOWS_SMI).exists() {
-        let out = output_within(
-            WINDOWS_SMI,
-            &["--query-compute-apps=pid,process_name", "--format=csv,noheader"],
-            Duration::from_secs(10),
-        )
-        .unwrap_or_default();
-        for line in out.lines() {
-            let (pid, name) = line.split_once(',').unwrap_or((line, ""));
-            let name = name.trim();
-            let lower = name.to_lowercase();
-            let Ok(pid) = pid.trim().parse::<i64>() else { continue };
-            if !name.is_empty() && !WINDOWS_NOISE.iter().any(|n| lower.contains(n)) {
-                let short = name.rsplit('\\').next().unwrap_or(name).to_string();
-                users.push(GpuUser { place: "windows".into(), pid, name: short });
-            }
+        let out = output_within(WINDOWS_SMI, COMPUTE_APPS, Duration::from_secs(10)).unwrap_or_default();
+        for (pid, name) in compute_apps(&out, &WINDOWS_NOISE) {
+            users.push(GpuUser { place: "windows".into(), pid, name });
         }
     }
     users
+}
+
+const COMPUTE_APPS: &[&str] = &["--query-compute-apps=pid,process_name", "--format=csv,noheader"];
+
+/// `pid, name` lines of nvidia-smi's compute apps: the pid and the program's short name, without
+/// the ones whose name holds any of `noise`.
+fn compute_apps(out: &str, noise: &[&str]) -> Vec<(i64, String)> {
+    let mut apps = Vec::new();
+    for line in out.lines() {
+        let (pid, name) = line.split_once(',').unwrap_or((line, ""));
+        let name = name.trim();
+        let lower = name.to_lowercase();
+        let Ok(pid) = pid.trim().parse::<i64>() else { continue };
+        if !name.is_empty() && !noise.iter().any(|n| lower.contains(n)) {
+            apps.push((pid, name.rsplit(['\\', '/']).next().unwrap_or(name).to_string()));
+        }
+    }
+    apps
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use GpuState::*;
+
+    #[test]
+    fn compute_apps_are_read_with_their_short_names() {
+        let out = "1234, /usr/bin/python3\n88, C:\\Windows\\explorer.exe\n[N/A], x\n99, C:\\Tools\\blender.exe\n";
+        assert_eq!(compute_apps(out, &[]).len(), 3);
+        assert_eq!(
+            compute_apps(out, &WINDOWS_NOISE),
+            vec![(1234, "python3".to_string()), (99, "blender.exe".to_string())]
+        );
+    }
 
     struct Feeder(OutsideDetector);
 
@@ -364,31 +446,21 @@ mod tests {
     }
 
     #[test]
-    fn after_our_job_ends_quiet_samples_are_needed_before_the_next_start() {
+    fn one_high_reading_after_our_job_is_not_yet_someone_outside() {
+        // The daemon holds the next job on it; the state itself waits for more.
+        let mut d = Feeder::new();
+        d.quiet(3);
+        assert_eq!(d.feed(&[at(95, 58.0)], true), Free);
+        assert_eq!(d.feed(&[at(95, 58.0)], false), Free);
+        assert!(!d.0.quiet(&at(95, 58.0).unwrap()));
+        assert!(d.0.quiet(&at(0, 6.0).unwrap()));
+    }
+
+    #[test]
+    fn the_owner_starting_after_our_queue_runs_dry_is_caught() {
         let mut d = Feeder::new();
         d.quiet(3);
         d.feed(&[at(95, 58.0)], true);
-        d.0.job_ended();
-        assert_eq!(d.quiet(2), Settling);
-        assert_eq!(d.quiet(1), Free);
-    }
-
-    #[test]
-    fn a_measuring_gap_does_not_skip_the_quiet_wait_after_a_job() {
-        let mut d = Feeder::new();
-        d.quiet(3);
-        d.0.job_ended();
-        d.feed(&[None], false);
-        assert_eq!(d.feed(&[at(95, 58.0)], true), Settling); // another light job still runs
-        assert_eq!(d.quiet(2), Settling);
-        assert_eq!(d.quiet(1), Free);
-    }
-
-    #[test]
-    fn the_owner_starting_right_after_our_job_ends_is_caught() {
-        let mut d = Feeder::new();
-        d.quiet(3);
-        d.0.job_ended();
         assert_eq!(d.busy(2), Outside);
     }
 

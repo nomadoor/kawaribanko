@@ -14,7 +14,8 @@
 //! carry the secret from `<home>/token`, which only the owner can read, and must not come from a
 //! browser.
 
-use std::collections::{HashMap, HashSet};
+use kawaribanko_client::t;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::io::AsRawFd;
@@ -25,61 +26,32 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kawaribanko_proto::{
-    state_words, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status, CLIENT_HEADER,
+    state_words, DaemonInfo, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status,
+    CLIENT_HEADER,
 };
 use rusqlite::params;
 use serde_json::{json, Map, Value};
 
-use crate::estimate::{estimate, remaining, written_after_steps, written_left};
+use crate::estimate::{estimate, remaining, written_after_steps, written_fraction, written_left, Pace};
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
-use crate::procs::{carries_token, descendants, job_processes, process_start, signal_process, JOB_ENV};
+use crate::procs::{
+    carries_token, cpu_seconds, descendants, describe_process, job_processes, process_start, signal_process, JOB_ENV,
+};
 use crate::store::{random_hex, Job, Store, MAX_ETA};
 
 const AGING_S: f64 = 600.0;
+/// CPU a job's leftovers may use (cores, on average) and still count as only waiting.
+const LEFT_CPU: f64 = 0.05;
 const EMPTY_SCANS_TO_END: u32 = 2;
 const KEEP_LOGS_DAYS: f64 = 14.0;
+/// VRAM (MiB) a job may leave held after it before the one who queued it is told.
+const LEFT_MIB: i64 = 1024;
 
 // --- places -----------------------------------------------------------------------------------
 
-/// HOME, or the home in the user database when HOME is not set (a bare cron job, say).
-fn user_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(h);
-    }
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let mut buf = vec![0 as libc::c_char; 16 << 10];
-    // SAFETY: getpwuid_r writes into the buffers we own and sets `found` on success.
-    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if rc == 0 && !found.is_null() && !pw.pw_dir.is_null() {
-        // SAFETY: pw_dir points into `buf`, NUL-terminated.
-        let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
-        use std::os::unix::ffi::OsStrExt;
-        return PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-    }
-    die("kawaribanko: HOME is not set and the user database has no home for this user".into())
-}
-
-fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~") {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => user_home().join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(path),
-    }
-}
-
-/// Absolute: the daemon runs with this folder as its working directory, so a relative path would
-/// point somewhere else for it than for the CLI that started it.
-pub fn home() -> PathBuf {
-    let raw = std::env::var("KAWARIBANKO_HOME").ok().filter(|h| !h.is_empty());
-    let path = raw.map(|h| expand(&h)).unwrap_or_else(|| user_home().join(".local/state/kawaribanko"));
-    std::fs::canonicalize(&path).or_else(|_| std::path::absolute(&path)).unwrap_or(path)
-}
-
-pub fn socket_path() -> PathBuf {
-    home().join("sock")
-}
+pub use kawaribanko_client::{home, open_token, read_token, socket_path, uid, user_home, valid_secret};
 
 pub fn port() -> u16 {
     std::env::var("KAWARIBANKO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7419)
@@ -107,11 +79,6 @@ fn say(line: &str) {
 fn die(msg: String) -> ! {
     eprintln!("{msg}");
     std::process::exit(1)
-}
-
-fn uid() -> u32 {
-    // SAFETY: getuid cannot fail.
-    unsafe { libc::getuid() }
 }
 
 /// Open the lock file, making its folder if needed, refusing a folder others can write to and a
@@ -147,31 +114,6 @@ pub fn prepare_home(path: &Path) {
             path.display()
         ));
     }
-}
-
-/// The secret as written in `<home>/token`. Opened without following a link and without
-/// blocking (a FIFO in its place must not hang the reader), and read only if it is a regular file.
-pub fn read_token(home: &Path) -> std::io::Result<String> {
-    Ok(open_token(home)?.0)
-}
-
-/// The value, and whether the file is the owner's alone.
-fn open_token(home: &Path) -> std::io::Result<(String, bool)> {
-    use std::io::Read;
-    let mut f =
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(home.join("token"))?;
-    let m = f.metadata()?;
-    if !m.file_type().is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "token is not a regular file"));
-    }
-    let mine = m.uid() == uid() && m.mode() & 0o077 == 0;
-    let mut raw = Vec::new();
-    f.by_ref().take(1024).read_to_end(&mut raw)?;
-    Ok((String::from_utf8_lossy(&raw).trim().to_string(), mine))
-}
-
-pub fn valid_secret(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The owner's secret. It appears whole or not at all: written to a temporary file, then renamed
@@ -295,6 +237,9 @@ pub struct Config {
     pub stale_after: f64,
     /// The umask jobs get: the caller's, not the daemon's own 077.
     pub user_umask: u32,
+    /// Seconds the GPU stays quiet after a job's command ended, with only what it started left
+    /// running, before the job gives its turn back and leaves those running.
+    pub left_quiet: f64,
 }
 
 fn setting<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -316,6 +261,7 @@ impl Config {
             resume_after: setting("KAWARIBANKO_RESUME_AFTER", 10),
             stale_after: setting("KAWARIBANKO_STALE", 10.0),
             user_umask: 0o022,
+            left_quiet: setting("KAWARIBANKO_LEFT_QUIET", 600.0),
         };
         // A bad value must stop the start, not kill the watching threads later.
         let sane = cfg.tick.is_finite()
@@ -324,9 +270,11 @@ impl Config {
             && cfg.stale_after >= 0.0
             && (0..=100).contains(&cfg.high)
             && cfg.stop_after >= 1
-            && cfg.resume_after >= 1;
+            && cfg.resume_after >= 1
+            && cfg.left_quiet.is_finite()
+            && cfg.left_quiet >= 0.0;
         if !sane {
-            die("kawaribanko: KAWARIBANKO_TICK, _STALE, _HIGH, _STOP_AFTER or _RESUME_AFTER is out of range".into());
+            die("kawaribanko: KAWARIBANKO_TICK, _STALE, _HIGH, _STOP_AFTER, _RESUME_AFTER or _LEFT_QUIET is out of range".into());
         }
         cfg
     }
@@ -350,6 +298,20 @@ pub struct Core {
     procs: HashMap<i64, Child>,
     exit_codes: HashMap<i64, i32>,
     empty_scans: HashMap<i64, u32>,
+    /// When a job's processes were first found gone, and whether it had been told to stop by then.
+    gone_at: HashMap<i64, (f64, bool)>,
+    /// The lowest VRAM read while each job ran (MiB), for a job that ran alone.
+    vram_low: HashMap<i64, i64>,
+    /// Jobs that ran beside another of ours: what is left after them may be the other's.
+    crowded: HashSet<i64>,
+    /// Since when the GPU has been quiet while a job's command was over and only what it started
+    /// still ran (monotonic), and the CPU seconds those had used by then.
+    quiet_since: HashMap<i64, (f64, f64)>,
+    /// Supervisors of jobs that gave their turn back while what they started still runs: reaped
+    /// once those end, so none stays a zombie of the daemon.
+    let_go: Vec<Child>,
+    /// A quiet reading came after our last job ended (or our own load hides it): the next may go.
+    looked: bool,
     sample: Option<Sample>,
     /// The number of the last reading given to the detector.
     fed: u64,
@@ -360,6 +322,8 @@ pub struct Core {
     /// For each running job, the last progress line in its log and when it was first seen there:
     /// the time left counts down from then. The log's own time moves with every later line.
     progress_seen: std::cell::RefCell<HashMap<i64, (String, f64)>>,
+    /// Per running job, the pace of the progress its log shows.
+    progress_pace: std::cell::RefCell<HashMap<i64, Pace>>,
 }
 
 type Ordered = (Vec<i64>, HashMap<i64, Job>, HashMap<i64, Estimate>);
@@ -380,7 +344,14 @@ impl Core {
             procs: HashMap::new(),
             exit_codes: HashMap::new(),
             empty_scans: HashMap::new(),
+            gone_at: HashMap::new(),
+            vram_low: HashMap::new(),
+            crowded: HashSet::new(),
+            quiet_since: HashMap::new(),
+            let_go: Vec::new(),
+            looked: true,
             progress_seen: Default::default(),
+            progress_pace: Default::default(),
             sample: None,
             fed: 0,
             last_end: f64::NEG_INFINITY,
@@ -409,12 +380,21 @@ impl Core {
         let label = opt_str(body, "label")?;
         let key = opt_str(body, "key")?;
         let session = opt_str(body, "session")?;
+        let uses = opt_str(body, "uses")?.filter(|u| !u.is_empty());
+        if let Some(u) = uses {
+            holder_name(u)?;
+        }
+        let serve = opt_str(body, "serve")?.filter(|n| !n.is_empty());
+        let ready = opt_str(body, "ready")?.filter(|r| !r.trim().is_empty());
+        if let Some(n) = serve {
+            holder_name(n)?;
+        }
         let submit_id = opt_str(body, "submit_id")?.filter(|s| !s.is_empty());
         let texts = cmd
             .iter()
             .map(String::as_str)
             .chain(env.iter().flat_map(|(k, v)| [k.as_str(), v.as_str().unwrap_or("")]))
-            .chain([cwd, label, key, session].into_iter().flatten());
+            .chain([cwd, label, key, session, serve, ready].into_iter().flatten());
         if texts.into_iter().any(|t| t.contains('\0')) {
             return bad("NUL characters are not allowed");
         }
@@ -435,14 +415,26 @@ impl Core {
                 return bad(format!("no job #{a} to come after"));
             }
         }
+        if let Some(n) = serve {
+            let same = self
+                .store
+                .ids("SELECT id FROM jobs WHERE serve=? AND state IN ('queued','starting','running','serving')", [n])?;
+            if let Some(other) = same.first() {
+                return bad(format!("{n} is already #{other}"));
+            }
+            if self.registered()?.contains_key(n) {
+                return bad(format!("{n} is already a holder (kwb holder {n} --remove first)"));
+            }
+        }
         let joined = cmd.join(" ");
         let key = key.filter(|k| !k.is_empty()).or(label.filter(|l| !l.is_empty())).unwrap_or(&joined);
         let cwd = cwd.filter(|c| !c.is_empty()).unwrap_or("/");
-        let light = truthy(body.get("light"));
+        // Bringing a server up loads its models: never beside another job.
+        let light = truthy(body.get("light")) && serve.is_none();
         let id = self.store.tx(|s| {
             s.exec(
                 "INSERT INTO jobs(submit_id, token, label, key, cmd, cwd, env, session, light, after, eta_declared,
-                 state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
+                 uses, serve, ready, state, submitted_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?, 'queued', ?)",
                 params![
                     submit_id,
                     random_hex(16),
@@ -455,6 +447,9 @@ impl Core {
                     light as i64,
                     after,
                     eta,
+                    uses,
+                    serve,
+                    ready,
                     now()
                 ],
             )?;
@@ -466,25 +461,33 @@ impl Core {
     }
 
     pub fn job(&self, id: i64) -> Result<Option<JobDetail>> {
-        Ok(self.store.job(id)?.map(|j| JobDetail {
-            id: j.id,
-            label: j.label,
-            key: j.key,
-            cmd: j.cmd,
-            cwd: j.cwd,
-            session: j.session,
-            light: j.light,
-            after: j.after,
-            eta_declared: j.eta_declared,
-            state: j.state,
-            submitted_at: j.submitted_at,
-            started_at: j.started_at,
-            ended_at: j.ended_at,
-            exit_code: j.exit_code,
-            pid: j.pid,
-            cancel: j.cancel,
-            log: j.log,
-            reason: j.reason,
+        Ok(self.store.job(id)?.map(|j| {
+            let left = if self.main_over(&j).is_some() { Self::left_running(&j) } else { Vec::new() };
+            let main = self.main_over(&j).filter(|_| !left.is_empty());
+            JobDetail {
+                id: j.id,
+                label: j.label,
+                key: j.key,
+                cmd: j.cmd,
+                cwd: j.cwd,
+                session: j.session,
+                light: j.light,
+                after: j.after,
+                eta_declared: j.eta_declared,
+                state: j.state,
+                submitted_at: j.submitted_at,
+                started_at: j.started_at,
+                ended_at: j.ended_at,
+                exit_code: j.exit_code,
+                pid: j.pid,
+                cancel: j.cancel,
+                log: j.log,
+                reason: j.reason,
+                serve: j.serve,
+                vram_left: j.vram_left,
+                main_ended: main.map(|(_, at)| at),
+                left,
+            }
         }))
     }
 
@@ -505,8 +508,10 @@ impl Core {
                 Ok("cancelled")
             }
             // The caller only wanted it out of the queue; it has started.
-            "starting" | "running" if if_queued => Ok("running"),
-            "starting" | "running" => {
+            "starting" | "running" | "serving" if if_queued => Ok("running"),
+            // Its processes are gone; it is being written down as it ended.
+            "starting" | "running" | "serving" if self.gone_at.contains_key(&id) => Ok("ended"),
+            "starting" | "running" | "serving" => {
                 self.store.exec(
                     "UPDATE jobs SET cancel=MAX(cancel, ?), reason=COALESCE(reason, ?) WHERE id=?",
                     params![if force { 2 } else { 1 }, reason, id],
@@ -533,9 +538,11 @@ impl Core {
         let mut roots: HashSet<i32> = job_processes(&token).into_iter().collect();
         roots.extend(leader);
         // Each root's descendants first, deepest first: children that dropped the token are found
-        // only through their parents. With SIGKILL a root that still has live descendants is
-        // spared this round: the supervisor (a subreaper) keeps collecting orphans until the tree
-        // is gone, and a later scan kills what is left.
+        // only through their parents. With SIGKILL the supervisor, while it still has live
+        // descendants, is spared this round: as a subreaper it keeps collecting orphans until the
+        // tree is gone, and a later scan kills what is left. Any other root goes now, or a loop
+        // that keeps starting children would never be killed; its orphans go to the supervisor.
+        // With the supervisor not known, every root with live descendants is spared, as before.
         let mut spared = HashSet::new();
         let mut seen = HashSet::new();
         for &root in &roots {
@@ -547,7 +554,10 @@ impl Core {
                 }
                 signal_process(*pid, sig, |p| process_start(p).as_ref() == Some(started));
             }
-            if sig == libc::SIGKILL && under.iter().any(|(_, s)| s.is_some()) {
+            if sig == libc::SIGKILL
+                && (leader.is_none() || leader == Some(root))
+                && under.iter().any(|(_, s)| s.is_some())
+            {
                 spared.insert(root);
             }
         }
@@ -566,6 +576,133 @@ impl Core {
 
     fn exit_file(&self, id: i64) -> PathBuf {
         self.cfg.home.join("logs").join(format!("{id}.exit"))
+    }
+
+    /// What lets a server of `kwb serve` go: stopping job `id`, through this daemon (the release
+    /// runs with the next job's environment, which may name no home or another).
+    fn serve_release(&self, id: i64) -> Vec<String> {
+        vec![crate::cli::me(), "__unserve".into(), id.to_string(), self.cfg.home.to_string_lossy().into_owned()]
+    }
+
+    /// Where the supervisor of a `kwb serve` job says its server is ready.
+    fn ready_file(&self, id: i64) -> PathBuf {
+        self.cfg.home.join("logs").join(format!("{id}.ready"))
+    }
+
+    fn main_file(&self, id: i64) -> PathBuf {
+        self.cfg.home.join("logs").join(format!("{id}.main"))
+    }
+
+    /// The command's own exit code and when it ended (epoch seconds), once it ended while what it
+    /// started still runs.
+    fn main_ended(&self, id: i64) -> Option<(i32, f64)> {
+        let file = self.main_file(id);
+        let code = std::fs::read_to_string(&file).ok()?.trim().parse().ok()?;
+        let at = std::fs::metadata(&file).ok()?.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((code, at.as_secs_f64()))
+    }
+
+    /// What a job whose command is over still has running, besides its supervisor: by its mark,
+    /// and under its supervisor for what dropped the mark (`env -i`).
+    fn left_pids(job: &Job) -> Vec<i32> {
+        let mut pids = job_processes(&job.token);
+        if job.leader_alive_by_pid() {
+            let shim = job.pid.expect("alive means known") as i32;
+            // Not zombies: nothing runs in them.
+            pids.extend(descendants(shim).into_iter().filter(|(_, start)| start.is_some()).map(|(p, _)| p));
+            pids.retain(|&p| p != shim);
+        }
+        pids.sort_unstable();
+        pids.dedup();
+        pids
+    }
+
+    fn left_running(job: &Job) -> Vec<String> {
+        Self::left_pids(job).into_iter().map(describe_process).collect()
+    }
+
+    /// The command of a job that may still give its turn back early: over, with what it started
+    /// still running. Not a server (it is meant to stay) nor a job being stopped.
+    fn main_over(&self, job: &Job) -> Option<(i32, f64)> {
+        (job.state == "running" && job.serve.is_none() && job.cancel == 0).then(|| self.main_ended(job.id)).flatten()
+    }
+
+    /// The command ended, and since then the GPU has stayed quiet and what it started has hardly
+    /// used the CPU either: those are no work, only something left waiting (a runner, a
+    /// connection). The job gives its turn back and leaves them running; if they take the GPU
+    /// later, that is work outside the window, as anyone's. Work in a CPU stage (preparing data,
+    /// downloading) uses the CPU, and keeps the turn.
+    fn maybe_let_go(&mut self, job: &Job, latest: &impl Fn() -> Reading) -> Result<()> {
+        let id = job.id;
+        let Some((code, at)) = self.main_over(job) else {
+            self.quiet_since.remove(&id);
+            return Ok(());
+        };
+        let reading = latest();
+        let quiet = mono() - reading.finished <= self.cfg.stale_after
+            && reading.sample.is_some_and(|s| self.detector.quiet(&s));
+        if !quiet {
+            self.quiet_since.remove(&id);
+            return Ok(());
+        }
+        let pids = Self::left_pids(job);
+        // With the supervisor: what ends is reaped by it or by one still here, and counted on. A
+        // zombie not reaped yet still holds its own time.
+        let mut counted = pids.clone();
+        if job.leader_alive_by_pid() {
+            let shim = job.pid.expect("alive means known") as i32;
+            counted.push(shim);
+            counted.extend(descendants(shim).into_iter().filter(|(_, start)| start.is_none()).map(|(p, _)| p));
+        }
+        let cpu: f64 = counted.iter().map(|&p| cpu_seconds(p)).sum();
+        let (since, cpu_then) = *self.quiet_since.entry(id).or_insert_with(|| (mono(), cpu));
+        let span = mono() - since;
+        if span < self.cfg.left_quiet {
+            return Ok(());
+        }
+        if cpu - cpu_then > LEFT_CPU * span {
+            // Busy on the CPU: counted again from now.
+            self.quiet_since.insert(id, (mono(), cpu));
+            return Ok(());
+        }
+        let left: Vec<String> = pids.into_iter().map(describe_process).collect();
+        let (quiet, n, list) = (crate::cli::human(Some(self.cfg.left_quiet)), left.len(), left.join(" / "));
+        let mut why = t!(
+            "コマンドは終わり、GPUもCPUも{quiet}静かだったので、残った{n}個のプロセスを置いて順番を返した: {list}",
+            "the command ended and GPU and CPU stayed quiet for {quiet}, so the {n} processes it left were left running and the turn went on: {list}"
+        );
+        if let Some((cut, _)) = why.char_indices().nth(600) {
+            why.truncate(cut);
+        }
+        let state = if code == 0 { "done" } else { "failed" };
+        self.store.tx(|s| {
+            // Timed to the command's end: the estimates of the next ones are not stretched.
+            s.exec(
+                "UPDATE jobs SET state=?, exit_code=?, ended_at=?, reason=?, env='{}' WHERE id=?",
+                params![state, code, at, why, id],
+            )?;
+            s.bump_version()
+        })?;
+        let _ = std::fs::remove_file(self.main_file(id));
+        if let Some(child) = self.procs.remove(&id) {
+            self.let_go.push(child);
+        }
+        self.forget(id);
+        self.job_ended(mono());
+        Ok(())
+    }
+
+    /// Drops what the daemon kept about a job that has ended.
+    fn forget(&mut self, id: i64) {
+        if let Some(mut child) = self.procs.remove(&id) {
+            let _ = child.try_wait();
+        }
+        self.exit_codes.remove(&id);
+        self.empty_scans.remove(&id);
+        self.gone_at.remove(&id);
+        self.vram_low.remove(&id);
+        self.crowded.remove(&id);
+        self.quiet_since.remove(&id);
     }
 
     fn recorded_exit(&self, id: i64) -> Option<i32> {
@@ -587,9 +724,39 @@ impl Core {
             env.extend(o.into_iter().filter_map(|(k, v)| Some((k, v.as_str()?.to_string()))));
         }
         env.push((JOB_ENV.into(), job.token.clone()));
+        // Whatever holds the GPU loaded and idle is let go first, unless this job or one already
+        // running (a light one beside it) works through it.
+        let mut used: Vec<String> = self
+            .store
+            .jobs("WHERE state IN ('starting','running') AND uses IS NOT NULL", [])?
+            .into_iter()
+            .filter_map(|j| j.uses)
+            .collect();
+        used.extend(job.uses.clone());
+        let release: Vec<(String, Vec<String>)> =
+            self.holders()?.into_iter().filter(|(name, _)| !used.contains(name)).collect();
+        if !release.is_empty() {
+            env.push((crate::shim::RELEASE_ENV.into(), json!(release).to_string()));
+        }
+        if job.serve.is_some() {
+            let file = self.ready_file(id);
+            let _ = std::fs::remove_file(&file);
+            env.push((crate::shim::READY_FILE_ENV.into(), file.to_string_lossy().into_owned()));
+            env.push((crate::shim::READY_ENV.into(), job.ready.clone().unwrap_or_default()));
+        }
+        // Beside one of ours, even one whose processes are gone: what is left is either's.
+        let beside = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [id])?;
         let launched = self.launch(job, &log, &env);
         match launched {
             Ok(child) => {
+                // From the reading before it started: a job may fill the card before the next one.
+                if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
+                    self.vram_low.insert(id, mib);
+                }
+                if !beside.is_empty() {
+                    self.crowded.insert(id);
+                    self.crowded.extend(beside);
+                }
                 let pid = child.id() as i64;
                 self.procs.insert(id, child);
                 self.store.tx(|s| {
@@ -613,7 +780,7 @@ impl Core {
                     )?;
                     s.bump_version()
                 })?;
-                self.job_ended();
+                self.job_ended(mono());
             }
         }
         Ok(())
@@ -639,6 +806,11 @@ impl Core {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
+        // A job queued with no language of its own (over HTTP) speaks the daemon's in its log.
+        let says = |k: &str| env.iter().any(|(key, v)| key == k && !v.is_empty());
+        if !["KAWARIBANKO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"].into_iter().any(says) {
+            command.env("KAWARIBANKO_LANG", if kawaribanko_client::ja() { "ja" } else { "en" });
+        }
         // SAFETY: setsid and umask are async-signal-safe.
         unsafe {
             command.pre_exec(move || {
@@ -652,9 +824,11 @@ impl Core {
         command.spawn()
     }
 
-    /// Match active jobs with reality; a job ends when none of its processes is left.
-    fn reconcile(&mut self) -> Result<()> {
-        for job in self.store.jobs("WHERE state IN ('starting','running')", [])? {
+    /// Match active jobs with reality; a job ends when none of its processes is left. A server
+    /// started with `kwb serve` gives its turn back once ready and becomes a holder; it ends, and
+    /// stops being one, when its processes are gone. `latest` gives the newest GPU reading.
+    fn reconcile(&mut self, latest: &impl Fn() -> Reading) -> Result<()> {
+        for job in self.store.jobs("WHERE state IN ('starting','running','serving')", [])? {
             let id = job.id;
             if let Some(child) = self.procs.get_mut(&id) {
                 if let std::collections::hash_map::Entry::Vacant(slot) = self.exit_codes.entry(id) {
@@ -665,48 +839,108 @@ impl Core {
             }
             if self.leader_alive(&job) || !job_processes(&job.token).is_empty() {
                 self.empty_scans.insert(id, 0);
+                self.gone_at.remove(&id);
                 if job.state == "starting" {
                     // Launched before a crash: it is running.
                     self.store.exec("UPDATE jobs SET state='running', env='{}' WHERE id=?", [id])?;
                 }
+                if job.state != "serving" && job.serve.is_some() && job.cancel == 0 && self.ready_file(id).exists() {
+                    self.now_serving(&job)?;
+                }
                 if job.cancel != 0 {
                     self.terminate(id)?;
                 }
+                self.maybe_let_go(&job, latest)?;
                 continue;
             }
             // A child may be forking a grandchild just as we scan; one empty scan is not enough.
+            // A stop asked after this comes too late to stop anything.
+            let (gone, told) = *self.gone_at.entry(id).or_insert_with(|| (mono(), job.cancel != 0));
             let scans = self.empty_scans.entry(id).or_insert(0);
             *scans += 1;
             if *scans < EMPTY_SCANS_TO_END {
                 continue;
             }
+            // The end waits for a reading begun after the processes were gone (a tick or two): it
+            // tells what the job left behind, and the next job's look is that same reading.
+            let reading = latest();
+            let fresh = mono() - reading.finished <= self.cfg.stale_after;
+            // A server let go is followed by the job that let it go, already started: no look.
+            if job.state != "serving" && fresh && reading.began < gone && mono() - gone < 10.0 {
+                continue;
+            }
+            let vram_left = self.left_behind(&job, &reading, fresh && reading.began >= gone)?;
             // From the supervisor; survives a daemon restart.
             let code = self.recorded_exit(id).or_else(|| self.exit_codes.get(&id).copied());
-            let state = if job.cancel != 0 {
-                "cancelled"
-            } else {
-                match code {
-                    Some(0) => "done",
-                    Some(_) => "failed",
-                    None => "lost", // the supervisor itself was killed: result unknown
+            let (state, why) = match code {
+                // A server ends when it is let go: that is how it is meant to end.
+                _ if job.state == "serving" && told => ("done", None),
+                _ if told => ("cancelled", None),
+                // Whatever its command returned, a server that never came up did not do its work.
+                _ if job.serve.is_some() && job.state != "serving" => {
+                    ("failed", Some(t!("準備ができる前に終わった", "ended before it was ready")))
                 }
+                Some(0) => ("done", None),
+                Some(_) => ("failed", None),
+                None => ("lost", None), // the supervisor itself was killed: result unknown
+            };
+            // Stopped is how a server is let go; its signal is no failure to report.
+            let code = match code {
+                _ if job.state == "serving" && told => Some(0),
+                // Failed, so not 0, whatever the command returned.
+                Some(0) if why.is_some() => Some(1),
+                c => c,
             };
             self.store.tx(|s| {
                 s.exec(
-                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, env='{}' WHERE id=?",
-                    params![state, code, now(), id],
+                    "UPDATE jobs SET state=?, exit_code=?, ended_at=?, vram_left=?, reason=COALESCE(?, reason),
+                     env='{}' WHERE id=?",
+                    params![state, code, now(), vram_left, why, id],
                 )?;
                 s.bump_version()
             })?;
             let _ = std::fs::remove_file(self.exit_file(id)); // the result is in the database now
-            if let Some(mut child) = self.procs.remove(&id) {
-                let _ = child.try_wait();
-            }
-            self.exit_codes.remove(&id);
-            self.empty_scans.remove(&id);
-            self.job_ended();
+            let _ = std::fs::remove_file(self.ready_file(id));
+            let _ = std::fs::remove_file(self.main_file(id));
+            self.forget(id);
+            self.job_ended(gone);
         }
         Ok(())
+    }
+
+    /// The server is ready: it gives the turn back and is let go, by stopping it, before a job
+    /// that does not use it.
+    fn now_serving(&mut self, job: &Job) -> Result<()> {
+        self.store.tx(|s| {
+            // The time to come up, not the time it stayed up, is what the next one is estimated by.
+            s.exec("UPDATE jobs SET state='serving', ready_at=? WHERE id=?", params![now(), job.id])?;
+            s.bump_version()
+        })?;
+        let _ = std::fs::remove_file(self.ready_file(job.id));
+        self.vram_low.remove(&job.id);
+        self.job_ended(mono());
+        Ok(())
+    }
+
+    /// MiB the card holds more than at its lowest while the job ran, when that is a lot: something
+    /// it started kept its memory. Only from a reading begun after its processes were gone
+    /// (`after`), and only when no other job of ours could hold that memory. A server, or a job
+    /// through a holder, is meant to leave memory behind.
+    fn left_behind(&self, job: &Job, reading: &Reading, after: bool) -> Result<Option<i64>> {
+        if !after
+            || job.state == "serving"
+            || job.serve.is_some()
+            || job.uses.is_some()
+            || self.crowded.contains(&job.id)
+        {
+            return Ok(None);
+        }
+        let others =
+            self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running') AND id != ?", [job.id])?;
+        let (Some(now_mib), Some(low)) = (reading.sample.and_then(|s| s.mem_used), self.vram_low.get(&job.id)) else {
+            return Ok(None);
+        };
+        Ok((others.is_empty() && now_mib - low >= LEFT_MIB).then_some(now_mib - low))
     }
 
     // --- turns ----------------------------------------------------------------------------------
@@ -717,8 +951,9 @@ impl Core {
             .store
             .db
             .prepare(
-                "SELECT ended_at - started_at, eta_declared FROM jobs WHERE key=? AND state='done'
-                 AND started_at IS NOT NULL AND ended_at > started_at ORDER BY ended_at DESC LIMIT 50",
+                "SELECT COALESCE(ready_at, ended_at) - started_at, eta_declared FROM jobs WHERE key=? AND state='done'
+                 AND started_at IS NOT NULL AND COALESCE(ready_at, ended_at) > started_at
+                 ORDER BY ended_at DESC LIMIT 50",
             )?
             .query_map([key], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
@@ -764,7 +999,12 @@ impl Core {
     fn done_deps(&self) -> Result<HashSet<i64>> {
         Ok(self
             .store
-            .ids("SELECT a.id FROM jobs j JOIN jobs a ON a.id = j.after WHERE j.state='queued' AND a.state='done'", [])?
+            // A server is there for what comes after it once it is up.
+            .ids(
+                "SELECT a.id FROM jobs j JOIN jobs a ON a.id = j.after WHERE j.state='queued'
+                 AND a.state IN ('done','serving')",
+                [],
+            )?
             .into_iter()
             .collect())
     }
@@ -785,7 +1025,11 @@ impl Core {
         }
         self.store.tx(|s| {
             for (id, dep, dep_state) in &rows {
-                let reason = format!("先に終わるはずの #{dep} が {}", state_words(dep_state));
+                let reason = t!(
+                    "先に終わるはずの #{dep} が {}",
+                    "#{dep}, which had to end first, {}",
+                    state_words(dep_state, kawaribanko_client::ja())
+                );
                 s.exec(
                     "UPDATE jobs SET state='cancelled', ended_at=?, reason=?, env='{}' WHERE id=?",
                     params![now, reason, id],
@@ -799,7 +1043,7 @@ impl Core {
     fn dispatch(&mut self) -> Result<()> {
         let now = now();
         self.drop_orphans(now)?;
-        if self.store.hold()? || self.detector.state != GpuState::Free {
+        if self.store.hold()? || self.detector.state != GpuState::Free || !self.looked {
             return Ok(());
         }
         let (ids, mut rows, estimates) = self.ordered(now)?;
@@ -820,19 +1064,26 @@ impl Core {
         Ok(())
     }
 
-    fn job_ended(&mut self) {
-        self.last_end = mono();
-        self.detector.job_ended();
+    /// `at`: when its processes were found gone (monotonic). Nothing new starts until a reading
+    /// begun after that is quiet.
+    fn job_ended(&mut self, at: f64) {
+        self.last_end = self.last_end.max(at);
+        self.looked = false;
     }
 
     /// Each reading counts once, and a reading begun before our last job ended does not count as
-    /// quiet after it: the detector counts readings, not ticks.
+    /// quiet after it: the detector counts readings, not ticks. The first one after a job ended
+    /// decides whether the next may start: power left on means the job's work goes on outside it.
     fn feed(&mut self, reading: Reading, running: bool) {
         if mono() - reading.finished > self.cfg.stale_after {
             self.detector.feed(None, running);
         } else if reading.number != self.fed && reading.began >= self.last_end {
             self.fed = reading.number;
             self.detector.feed(reading.sample, running);
+            // Under our own load nothing can be seen; the jobs beside it go on as before.
+            if !self.looked {
+                self.looked = running || reading.sample.is_some_and(|s| self.detector.quiet(&s));
+            }
         }
     }
 
@@ -840,12 +1091,23 @@ impl Core {
     /// `latest` gives the newest GPU reading; it is asked only after the jobs are matched, so the
     /// decision uses the reading of this moment, not one from before a slow round.
     pub fn step(&mut self, latest: impl Fn() -> Reading) -> Result<()> {
-        self.reconcile()?;
+        self.let_go.retain_mut(|c| matches!(c.try_wait(), Ok(None)));
+        self.reconcile(&latest)?;
         self.reconciled = true;
         let reading = latest();
         let fresh = mono() - reading.finished <= self.cfg.stale_after;
-        let running = !self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running')", [])?.is_empty();
+        let active = self.store.ids("SELECT id FROM jobs WHERE state IN ('starting','running')", [])?;
+        let running = !active.is_empty();
         self.sample = if fresh { reading.sample } else { None };
+        if active.len() > 1 {
+            self.crowded.extend(&active);
+        }
+        if let Some(mib) = self.sample.and_then(|s| s.mem_used) {
+            for id in &active {
+                let low = self.vram_low.entry(*id).or_insert(mib);
+                *low = (*low).min(mib);
+            }
+        }
         self.feed(reading, running);
         self.dispatch()?;
         self.tidy()
@@ -943,6 +1205,59 @@ impl Core {
         Ok(())
     }
 
+    // --- holders -------------------------------------------------------------------------------
+
+    /// Things that keep the GPU loaded while idle (a ComfyUI with its models, a model server),
+    /// each with the command that lets go. Before a job starts, every holder it does not work
+    /// through is let go, so it finds the VRAM free; a job through the same holder keeps it loaded.
+    /// The servers of `kwb serve` that are up are holders too, for as long as their job says so.
+    pub fn holders(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        let mut all = self.registered()?;
+        for job in self.store.jobs("WHERE state='serving' AND serve IS NOT NULL", [])? {
+            all.insert(job.serve.clone().expect("selected"), self.serve_release(job.id));
+        }
+        Ok(all)
+    }
+
+    /// The names of `kwb serve` servers queued, coming up or up.
+    pub fn servers(&self) -> Result<Vec<String>> {
+        Ok(self
+            .store
+            .jobs("WHERE serve IS NOT NULL AND state IN ('queued','starting','running','serving')", [])?
+            .into_iter()
+            .filter_map(|j| j.serve)
+            .collect())
+    }
+
+    /// The holders registered with `kwb holder` (or by `kwb comfy`).
+    fn registered(&self) -> Result<BTreeMap<String, Vec<String>>> {
+        Ok(self.store.meta("holders")?.and_then(|v| serde_json::from_value(v).ok()).unwrap_or_default())
+    }
+
+    /// Adds or replaces a holder, or takes it away when `release` is null.
+    pub fn set_holder(&mut self, body: &Map<String, Value>) -> Result<()> {
+        let name = holder_name(opt_str(body, "name")?.unwrap_or(""))?.to_string();
+        let server = self
+            .store
+            .ids("SELECT id FROM jobs WHERE serve=? AND state IN ('queued','starting','running','serving')", [&name])?;
+        if let Some(id) = server.first() {
+            return bad(format!("{name} is #{id} of kwb serve; it goes when that job ends"));
+        }
+        let mut all = self.registered()?;
+        match body.get("release") {
+            None | Some(Value::Null) => {
+                all.remove(&name);
+            }
+            Some(Value::Array(a))
+                if !a.is_empty() && a.iter().all(|v| v.as_str().is_some_and(|s| !s.contains('\0'))) =>
+            {
+                all.insert(name, a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect());
+            }
+            Some(_) => return bad("release must be a non-empty list of strings, or null"),
+        }
+        Ok(self.store.set_meta("holders", &json!(all))?)
+    }
+
     pub fn set_hold(&mut self, on: bool) -> Result<()> {
         self.store.tx(|s| {
             s.set_meta("hold", &json!(on))?;
@@ -967,6 +1282,8 @@ impl Core {
             reason: job.reason.clone(),
             log: job.log.clone(),
             estimate: e,
+            main_ended: None,
+            left: Vec::new(),
         }
     }
 
@@ -981,7 +1298,8 @@ impl Core {
             let durations: Vec<f64> = self.history(job.key.as_deref())?.into_iter().map(|(d, _)| d).collect();
             // The steps the job itself reports win over the earlier runs: they know this run. What
             // comes after the steps (decoding, saving) is taken from the last run of this kind.
-            let left = match job.log.as_deref().and_then(log_tail).and_then(|(tail, _)| written_left(&tail)) {
+            let tail = job.log.as_deref().and_then(log_tail);
+            let left = match tail.as_ref().and_then(|(tail, _)| written_left(tail)) {
                 Some((line, steps_left)) => {
                     let mut seen = self.progress_seen.borrow_mut();
                     let since = match seen.get(&job.id) {
@@ -994,30 +1312,50 @@ impl Core {
                     let after = self.after_steps(job.key.as_deref()).unwrap_or(0.0);
                     Some((steps_left + after - (now - since)).max(0.0))
                 }
-                None => remaining(e.seconds, elapsed, &durations),
+                // Any other progress the job shows, timed as it moves; else the earlier runs.
+                None => tail
+                    .as_ref()
+                    .and_then(|(tail, written)| Some((written_fraction(tail)?, *written)))
+                    .and_then(|(fraction, written)| {
+                        let mut paces = self.progress_pace.borrow_mut();
+                        let pace = paces.entry(job.id).or_insert_with(|| Pace::new(fraction, written));
+                        pace.see(fraction, written);
+                        pace.left(now)
+                    })
+                    .or_else(|| remaining(e.seconds, elapsed, &durations)),
             };
             ahead = match (ahead, left) {
                 (Some(a), Some(l)) => Some(a.max(l)),
                 _ => None,
             };
-            running.push(RunningJob { job: Self::view(&job, e), elapsed, remaining: left });
+            let mut view = Self::view(&job, e);
+            if let Some((_, at)) = self.main_over(&job) {
+                let left = Self::left_running(&job);
+                if !left.is_empty() {
+                    view.main_ended = Some(at);
+                    view.left = left;
+                }
+            }
+            running.push(RunningJob { job: view, elapsed, remaining: left });
         }
         self.progress_seen.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
+        self.progress_pace.borrow_mut().retain(|id, _| running.iter().any(|r| r.job.id == *id));
         ahead = ahead.filter(|a| a.is_finite());
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is
         // next_to_start in order.rs, which this does not replay.
-        let mut why: Option<String> = ahead.is_none().then(|| "走っている作業の残りが分からない".into());
+        let mut why: Option<String> =
+            ahead.is_none().then(|| t!("走っている作業の残りが分からない", "the running job's time left is unknown"));
         let hold = self.store.hold()?;
         if hold {
             ahead = None;
-            why = Some("本人が止めている".into());
-        } else if !matches!(self.detector.state, GpuState::Free | GpuState::Settling) {
+            why = Some(t!("本人が止めている", "paused by the owner"));
+        } else if self.detector.state != GpuState::Free {
             ahead = None;
             why = Some(if self.detector.state == GpuState::Outside {
-                "窓口の外でGPUが使われている".into()
+                t!("窓口の外でGPUが使われている", "the GPU is in use outside the queue")
             } else {
-                "GPUを測れない".into()
+                t!("GPUを測れない", "the GPU cannot be read")
             });
         }
         let (ids, rows, estimates) = self.ordered(now)?;
@@ -1029,7 +1367,10 @@ impl Core {
             if let Some(after) = job.after.filter(|a| !done_ok.contains(a)) {
                 if ahead.is_some() {
                     ahead = None;
-                    why = Some(format!("#{after} を待つ作業があり、順番が前後する"));
+                    why = Some(t!(
+                        "#{after} を待つ作業があり、順番が前後する",
+                        "a job waits for #{after}, so the order may shift"
+                    ));
                 }
             }
             let e = estimates[&i].clone();
@@ -1045,7 +1386,7 @@ impl Core {
                 match seconds {
                     Some(s) if (a + s).is_finite() => ahead = Some(a + s),
                     _ => {
-                        why = Some(format!("#{i} の見込みがない"));
+                        why = Some(t!("#{i} の見込みがない", "#{i} has no estimate"));
                         ahead = None;
                     }
                 }
@@ -1053,7 +1394,7 @@ impl Core {
         }
         let recent = self
             .store
-            .jobs("WHERE state NOT IN ('queued','starting','running') ORDER BY ended_at DESC LIMIT 5", [])?
+            .jobs("WHERE state NOT IN ('queued','starting','running','serving') ORDER BY ended_at DESC LIMIT 5", [])?
             .iter()
             .map(|j| Self::view(j, Estimate::unknown()))
             .collect();
@@ -1072,12 +1413,19 @@ impl Core {
             running,
             queue,
             recent,
+            serving: self
+                .store
+                .jobs("WHERE state='serving' ORDER BY started_at", [])?
+                .iter()
+                .map(|j| Self::view(j, Estimate::unknown()))
+                .collect(),
+            daemon: Some(DaemonInfo { version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id() }),
         })
     }
 
     pub fn own_pids(&self) -> Result<HashSet<i32>> {
         let mut pids = HashSet::new();
-        for job in self.store.jobs("WHERE state IN ('starting','running')", [])? {
+        for job in self.store.jobs("WHERE state IN ('starting','running','serving')", [])? {
             pids.extend(job_processes(&job.token));
             if job.leader_alive_by_pid() {
                 let pid = job.pid.expect("alive means known") as i32;
@@ -1123,16 +1471,33 @@ impl Daemon {
         }
     }
 
-    /// nvidia-smi on its own thread: when it hangs (a driver stuck after sleep), the watching of
-    /// jobs goes on and the GPU reads as unmeasurable instead of stale.
+    /// nvidia-smi on its own thread, one kept running: when it hangs (a driver stuck after
+    /// sleep), the watching of jobs goes on and the GPU reads as unmeasurable instead of stale,
+    /// and a new one is started. With a fake GPU, a file is read each tick.
     fn sample_loop(&self) {
+        let tick = Duration::from_secs_f64(self.tick);
         let mut number = 0;
-        loop {
-            let began = mono();
-            let sample = read_sample();
+        let mut put = |sample: Option<Sample>, began: f64| {
             number += 1;
-            *locked(&self.latest) = Reading { number, sample, began, finished: mono() };
-            std::thread::sleep(Duration::from_secs_f64(self.tick));
+            let finished = mono();
+            *locked(&self.latest) = Reading { number, sample, began, finished };
+            finished
+        };
+        loop {
+            match crate::gpu::SampleStream::start(tick) {
+                Some(stream) => {
+                    // A reading was taken somewhere since the one before it arrived.
+                    let mut began = mono();
+                    while let Some(sample) = stream.next(tick * 5 + Duration::from_secs(5)) {
+                        began = put(sample, began);
+                    }
+                }
+                None => {
+                    let began = mono();
+                    put(read_sample(), began);
+                }
+            }
+            std::thread::sleep(tick);
         }
     }
 
@@ -1205,6 +1570,8 @@ impl Daemon {
             "GET" => match parts.as_slice() {
                 ["status"] => answer(locked(&self.core).status().map(|s| json!(s))),
                 ["users"] => answer(self.users().map(|u| json!(u))),
+                ["holders"] => answer(locked(&self.core).holders().map(|h| json!(h))),
+                ["servers"] => answer(locked(&self.core).servers().map(|n| json!(n))),
                 ["jobs", n] if number(n).is_some() => match locked(&self.core).job(number(n).unwrap()) {
                     Ok(Some(j)) => (200, json!(j)),
                     Ok(None) => (404, json!({"error": "no such job"})),
@@ -1241,6 +1608,9 @@ impl Daemon {
                         );
                         answer(r.map(|r| json!({"ok": r == "cancelled" || r == "stopping", "result": r})))
                     }
+                    // A holder is a command the daemon runs, so it comes only through the socket.
+                    ["holders"] if !allow_submit => (403, json!({"error": "holders are set through the CLI's socket"})),
+                    ["holders"] => answer(locked(&self.core).set_holder(&body).map(|_| json!({"ok": true}))),
                     ["hold"] => answer(locked(&self.core).set_hold(true).map(|_| json!({"ok": true}))),
                     ["release"] => answer(locked(&self.core).set_hold(false).map(|_| json!({"ok": true}))),
                     ["move"] => answer(locked(&self.core).move_job(&body).map(|ok| json!({"ok": ok}))),
@@ -1251,6 +1621,14 @@ impl Daemon {
             _ => (404, json!({"error": "not found"})),
         }
     }
+}
+
+/// A holder's name: what `--uses` gives and `kwb holder` lists.
+fn holder_name(name: &str) -> Result<&str> {
+    if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+        return bad("a holder's name is 1 to 80 characters, none of them control characters");
+    }
+    Ok(name)
 }
 
 fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
@@ -1320,6 +1698,7 @@ mod tests {
             resume_after: 2,
             stale_after: 10.0,
             user_umask: 0o022,
+            left_quiet: 600.0,
         })
         .unwrap()
     }
@@ -1350,20 +1729,47 @@ mod tests {
     }
 
     #[test]
-    fn a_reading_begun_before_our_job_ended_is_not_quiet_after_it() {
+    fn a_reading_begun_before_our_job_ended_is_not_counted_after_it() {
+        // The tail of our own job's load must not read as someone outside.
         let dir = tempfile::tempdir().unwrap();
         let mut c = core(dir.path());
         c.feed(reading(1, 0, None), false);
         c.feed(reading(2, 0, None), false);
         let began = mono();
-        c.job_ended();
-        for n in 3..=5 {
-            c.feed(reading(n, 0, Some(began - 1.0)), false);
+        c.job_ended(mono());
+        for n in 3..=6 {
+            c.feed(reading(n, 95, Some(began - 1.0)), false);
         }
-        assert_eq!(c.detector.state, GpuState::Settling);
-        c.feed(reading(6, 0, None), false);
-        c.feed(reading(7, 0, None), false);
         assert_eq!(c.detector.state, GpuState::Free);
+    }
+
+    #[test]
+    fn the_next_job_waits_for_one_quiet_reading_begun_after_the_last_one_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = core(dir.path());
+        c.feed(reading(1, 0, None), false);
+        c.feed(reading(2, 0, None), false);
+        let gone = mono();
+        c.job_ended(gone);
+        assert!(!c.looked);
+        c.feed(reading(3, 0, Some(gone - 1.0)), false); // begun while the job still ran
+        assert!(!c.looked);
+        // Its work went on outside it (a container it only followed): held, not yet "outside".
+        c.feed(reading(4, 95, Some(gone)), false);
+        assert!(!c.looked);
+        assert_eq!(c.detector.state, GpuState::Free);
+        c.feed(reading(5, 0, Some(gone)), false);
+        assert!(c.looked);
+    }
+
+    #[test]
+    fn under_our_own_load_the_jobs_beside_it_need_no_look() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = core(dir.path());
+        let gone = mono();
+        c.job_ended(gone);
+        c.feed(reading(1, 95, Some(gone)), true);
+        assert!(c.looked);
     }
 
     #[test]

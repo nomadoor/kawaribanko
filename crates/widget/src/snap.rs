@@ -114,6 +114,7 @@ pub fn moved(window: &WebviewWindow) {
         crate::pop::let_go(&window);
         WATCHING.store(false, Ordering::SeqCst);
         stick(&window);
+        crate::pop::settled(&window);
     });
 }
 
