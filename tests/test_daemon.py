@@ -1551,6 +1551,16 @@ class SetupTest(unittest.TestCase):
         again = self.kwb("setup", "--yes")
         self.assertIn("set up already", again.stdout)
 
+    def test_the_language_chosen_in_setup_is_spoken_by_setup_itself(self):
+        # LANG=C says English; --lang ja must win for the rest of this same run, kwb's own lines too.
+        env = dict(self.d.env(), HOME=str(self.config / "home"), XDG_CONFIG_HOME=str(self.config),
+                   CLAUDE_CONFIG_DIR=str(self.config / "claude"), LANG="C", LC_ALL="", LC_MESSAGES="")
+        env.pop("KAWARIBANKO_LANG")
+        out = subprocess.run([KWB, "setup", "--yes", "--lang", "ja"], env=env, capture_output=True,
+                             text=True, timeout=30)
+        self.assertIn("窓口", out.stdout)
+        self.assertNotIn("the queue", out.stdout)
+
     def test_setup_puts_the_hook_in_codex_and_antigravity_when_they_are_there(self):
         home = self.config / "home"
         (home / ".codex").mkdir(parents=True)

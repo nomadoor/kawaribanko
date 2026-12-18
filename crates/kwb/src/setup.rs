@@ -45,7 +45,10 @@ pub fn integrations() -> Vec<(String, PathBuf)> {
 
 fn run_integration(path: &Path, what: &str, yes: bool) -> bool {
     let mut c = Command::new(path);
-    c.arg(what).env("KWB", crate::cli::me());
+    // The integration speaks as kwb does, even if config.toml could not be written.
+    c.arg(what)
+        .env("KWB", crate::cli::me())
+        .env("KAWARIBANKO_LANG", if kawaribanko_client::ja() { "ja" } else { "en" });
     if yes {
         c.arg("--yes");
     }
@@ -125,7 +128,7 @@ fn restart(pid: u32) -> bool {
 }
 
 pub fn setup(yes: bool, lang: Option<String>) -> i32 {
-    // Language first: everything after speaks it (from the next run of kwb on).
+    // Language first: everything after speaks it, in this run and the next ones.
     if let Some(l) = lang.as_deref().filter(|l| !matches!(*l, "en" | "ja")) {
         report(false, &format!("--lang {l}: en / ja"));
         return 2;
@@ -135,6 +138,7 @@ pub fn setup(yes: bool, lang: Option<String>) -> i32 {
         let default = if kawaribanko_client::ja() { "ja" } else { "en" };
         choose("Language / 言語", &["en", "ja"], default, yes)
     });
+    kawaribanko_client::use_lang(&lang);
     match set_config_value("lang", &lang) {
         Ok(()) => {
             report(true, &format!("lang = {lang} ({})", kawaribanko_client::config_dir().join("config.toml").display()))
