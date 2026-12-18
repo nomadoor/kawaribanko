@@ -1,14 +1,16 @@
 # kawaribanko
 
-English | [日本語](README.ja.md)
+[![English](https://img.shields.io/badge/lang-English-blue)](README.md) [![日本語](https://img.shields.io/badge/lang-%E6%97%A5%E6%9C%AC%E8%AA%9E-red)](README.ja.md)
 
 A queue for one GPU, shared in turns by you and your AI agents. *Kawaribanko* is Japanese for "taking turns".
 
-When agents start renders, trainings and image generations at the same time, they all slow to a crawl. kawaribanko runs the heavy jobs one at a time, in a sensible order, and shows who has the GPU now and when it frees up.
+When several agents, unaware of each other, start renders, trainings and image generations at the same time, they fight over the GPU and everything stalls. kawaribanko puts the heavy jobs in a queue and runs them in turn. You can also reorder the jobs that are waiting.
 
-- Runs on WSL (with a Windows tray widget) and on plain Linux. Needs one NVIDIA GPU
-- Works with ComfyUI and with AI coding agents (Claude Code, Codex, Antigravity)
-- English and Japanese
+- Shows who is using the GPU now, and when it frees up
+- Runs on WSL and Linux
+- NVIDIA GPUs only
+- ComfyUI and the like get a dedicated watcher
+- Works with Claude Code, Codex and Antigravity
 
 ## Install
 
