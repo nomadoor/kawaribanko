@@ -28,6 +28,7 @@
 //! everything it starts in a Job Object: the shim sees only the WSL side of a Windows program,
 //! so without the helper it could neither wait for what Blender starts nor stop it.
 
+use kawaribanko_client::t;
 use std::ffi::OsString;
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
@@ -114,19 +115,40 @@ impl Ready {
         let file = std::env::var(READY_FILE_ENV).ok().filter(|f| !f.is_empty())?;
         let now = std::time::Instant::now();
         let check = std::env::var(READY_ENV).unwrap_or_default();
-        Some(Ready { file, check, since: now, next: now, running: None, gave_up: None, unwritten: false, unstarted: false })
+        Some(Ready {
+            file,
+            check,
+            since: now,
+            next: now,
+            running: None,
+            gave_up: None,
+            unwritten: false,
+            unstarted: false,
+        })
     }
 
     /// True once the daemon can hear it; a file that cannot be written leaves the checks going.
     fn say_ready(&mut self) -> bool {
         match std::fs::write(&self.file, b"") {
             Ok(()) => {
-                println!("kawaribanko: 準備ができた。順番を返して居座りになる");
+                println!(
+                    "{}",
+                    t!(
+                        "kawaribanko: 準備ができた。順番を返して居座りになる",
+                        "kawaribanko: ready; the turn goes on and it stays up as a holder"
+                    )
+                );
                 true
             }
             Err(e) => {
                 if !std::mem::replace(&mut self.unwritten, true) {
-                    eprintln!("kawaribanko: 準備ができたことを窓口に伝えられない: {e}");
+                    eprintln!(
+                        "{}",
+                        t!(
+                            "kawaribanko: 準備ができたことを窓口に伝えられない: {e}",
+                            "kawaribanko: cannot tell the queue it is ready: {e}"
+                        )
+                    );
                 }
                 false
             }
@@ -137,7 +159,7 @@ impl Ready {
     fn give_up(&mut self, why: &str) {
         if self.gave_up.is_none() {
             if children_besides(self.running.map(|(p, _)| p)) {
-                eprintln!("kawaribanko: {why}ので止める");
+                eprintln!("{}", t!("kawaribanko: {why}ので止める", "kawaribanko: {why}; stopping it"));
             }
             self.cut();
             forward(libc::SIGTERM);
@@ -165,7 +187,13 @@ impl Ready {
             return true;
         }
         if main_done && !children_besides(self.running.map(|(p, _)| p)) {
-            eprintln!("kawaribanko: 準備ができる前にサーバーが終わった");
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: 準備ができる前にサーバーが終わった",
+                    "kawaribanko: the server ended before it was ready"
+                )
+            );
             self.cut();
             return false;
         }
@@ -176,7 +204,7 @@ impl Ready {
             }
             Some(_) => {}
             None if now - self.since > READY_LIMIT => {
-                let why = format!("15分たっても準備ができない（{}）", self.check);
+                let why = t!("15分たっても準備ができない（{}）", "not ready after 15 minutes ({})", self.check);
                 self.give_up(&why);
             }
             None if now >= self.next => {
@@ -208,7 +236,13 @@ impl Ready {
                     }
                     Err(e) => {
                         if !std::mem::replace(&mut self.unstarted, true) {
-                            eprintln!("kawaribanko: 準備の確かめを起こせない: {e}");
+                            eprintln!(
+                                "{}",
+                                t!(
+                                    "kawaribanko: 準備の確かめを起こせない: {e}",
+                                    "kawaribanko: cannot start the readiness check: {e}"
+                                )
+                            );
                         }
                         self.next = now + READY_EVERY;
                     }
@@ -246,7 +280,7 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
     let list: Vec<(String, Vec<String>)> =
         std::env::var(RELEASE_ENV).ok().and_then(|v| serde_json::from_str(&v).ok()).unwrap_or_default();
     for (name, argv) in list.into_iter().filter(|(_, a)| !a.is_empty()) {
-        println!("kawaribanko: {name} を下ろす");
+        println!("{}", t!("kawaribanko: {name} を下ろす", "kawaribanko: letting go {name}"));
         let mut command = Command::new(&argv[0]);
         command.args(&argv[1..]).env_remove(RELEASE_ENV).env_remove(READY_FILE_ENV).env_remove(READY_ENV);
         let mask = *set;
@@ -266,7 +300,13 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
         let mut child = match command.spawn() {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("kawaribanko: {name} を下ろすコマンドを起こせない: {e}");
+                eprintln!(
+                    "{}",
+                    t!(
+                        "kawaribanko: {name} を下ろすコマンドを起こせない: {e}",
+                        "kawaribanko: cannot start the command that lets go {name}: {e}"
+                    )
+                );
                 continue;
             }
         };
@@ -274,7 +314,13 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
         loop {
             match child.try_wait() {
                 Ok(Some(st)) if !st.success() => {
-                    eprintln!("kawaribanko: {name} を下ろすコマンドが失敗した（{st}）");
+                    eprintln!(
+                        "{}",
+                        t!(
+                            "kawaribanko: {name} を下ろすコマンドが失敗した（{st}）",
+                            "kawaribanko: the command that lets go {name} failed ({st})"
+                        )
+                    );
                     break;
                 }
                 Ok(Some(_)) | Err(_) => break,
@@ -288,7 +334,13 @@ fn release_holders(set: &libc::sigset_t) -> Option<i32> {
             }
             waited += 100;
             if waited >= RELEASE_LIMIT_MS {
-                eprintln!("kawaribanko: {name} を下ろすのに1分かかっても終わらないので、待たずに始める");
+                eprintln!(
+                    "{}",
+                    t!(
+                        "kawaribanko: {name} を下ろすのに1分かかっても終わらないので、待たずに始める",
+                        "kawaribanko: letting go {name} has not ended after a minute; starting without waiting"
+                    )
+                );
                 let _ = child.kill();
                 let _ = child.wait();
                 break;
@@ -353,7 +405,13 @@ fn through_helper(
             [h.to_os_string(), program].into_iter().chain(cmd[1..].iter().cloned()).collect()
         }
         None => {
-            eprintln!("kawaribanko: {HELPER} がないので、Windowsのプログラムが起こしたプロセスは待てず、止められない");
+            eprintln!(
+                "{}",
+                t!(
+                    "kawaribanko: {HELPER} がないので、Windowsのプログラムが起こしたプロセスは待てず、止められない",
+                    "kawaribanko: no {HELPER}, so what the Windows program starts can be neither waited for nor stopped"
+                )
+            );
             cmd.to_vec()
         }
     }
@@ -451,7 +509,10 @@ pub fn main(args: &[std::ffi::OsString]) -> i32 {
                 if code != Some(0) {
                     // The command failed before its server was ready: whatever it left is no server.
                     if let Some(r) = ready.as_mut() {
-                        r.give_up("準備ができる前に起こすコマンドが失敗した");
+                        r.give_up(&t!(
+                            "準備ができる前に起こすコマンドが失敗した",
+                            "the start command failed before it was ready"
+                        ));
                     }
                 }
             } else if ready.as_mut().is_some_and(|r| r.reaped(pid, status)) {

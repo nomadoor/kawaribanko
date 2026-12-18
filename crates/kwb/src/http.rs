@@ -4,10 +4,12 @@
 
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+pub use kawaribanko_client::{call_unix, reachable};
 
 pub const MAX_BODY: usize = 1 << 20;
 const MAX_LINE: usize = 8 << 10;
@@ -196,26 +198,6 @@ impl Drop for Release {
     }
 }
 
-/// A name for a Unix socket that fits the 107-byte limit: through an open handle on its folder
-/// (/proc/self/fd/N/sock) when the real path is longer. The handle lives as long as the guard.
-pub struct Reachable {
-    pub name: PathBuf,
-    _dir: Option<std::fs::File>,
-}
-
-pub fn reachable(path: &Path) -> std::io::Result<Reachable> {
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::AsRawFd;
-    if path.as_os_str().as_bytes().len() < 100 {
-        return Ok(Reachable { name: path.to_path_buf(), _dir: None });
-    }
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    let dir = std::fs::File::open(parent)?;
-    let file = path.file_name().unwrap_or_default();
-    let name = PathBuf::from(format!("/proc/self/fd/{}", dir.as_raw_fd())).join(file);
-    Ok(Reachable { name, _dir: Some(dir) })
-}
-
 pub fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
     use std::os::unix::fs::PermissionsExt;
     match std::fs::remove_file(path) {
@@ -228,89 +210,6 @@ pub fn bind_unix(path: &Path) -> std::io::Result<UnixListener> {
     let listener = UnixListener::bind(&name.name)?;
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
     Ok(listener)
-}
-
-/// A response: status code and body.
-pub struct Response {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-/// One request over the daemon's Unix socket.
-pub fn call_unix(
-    path: &Path,
-    method: &str,
-    target: &str,
-    headers: &[(&str, &str)],
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> std::io::Result<Response> {
-    let name = reachable(path)?;
-    let mut stream = UnixStream::connect(&name.name)?;
-    stream.set_timeouts(timeout);
-    let mut head = format!("{method} {target} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n");
-    for (k, v) in headers {
-        head.push_str(&format!("{k}: {v}\r\n"));
-    }
-    let body = body.unwrap_or_default();
-    head.push_str(&format!("Content-Length: {}\r\n\r\n", body.len()));
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    parse_response(&raw)
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "the daemon's answer broke off"))
-}
-
-/// One request over TCP, to a local server that is not the daemon (ComfyUI).
-pub fn call_tcp(
-    host: &str,
-    port: u16,
-    method: &str,
-    target: &str,
-    body: Option<&[u8]>,
-    timeout: Duration,
-) -> std::io::Result<Response> {
-    use std::net::{TcpStream, ToSocketAddrs};
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no address"))?;
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
-    let body = body.unwrap_or_default();
-    let head = format!(
-        "{method} {target} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(head.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()?;
-    let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
-    parse_response(&raw).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "the answer broke off"))
-}
-
-fn parse_response(raw: &[u8]) -> Option<Response> {
-    let end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&raw[..end]).ok()?;
-    let mut lines = head.split("\r\n");
-    let status: u16 = lines.next()?.split(' ').nth(1)?.parse().ok()?;
-    let mut body = raw[end + 4..].to_vec();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                let n: usize = v.trim().parse().ok()?;
-                if body.len() < n {
-                    return None;
-                }
-                body.truncate(n);
-            }
-        }
-    }
-    Some(Response { status, body })
 }
 
 #[cfg(test)]
@@ -337,13 +236,6 @@ mod tests {
             assert!(read_request(raw.as_bytes()).unwrap().body().is_err(), "{head}");
         }
         assert!(read_request(b"nonsense\r\n\r\n".as_slice()).is_none());
-    }
-
-    #[test]
-    fn a_response_is_cut_at_its_length() {
-        let r = parse_response(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}").unwrap();
-        assert_eq!((r.status, r.body.as_slice()), (403, b"{}".as_slice()));
-        assert!(parse_response(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\n{}").is_none());
     }
 
     #[test]

@@ -17,6 +17,8 @@ use webview2_com::Microsoft::Web::WebView2::Win32::{
 };
 use webview2_com::ProcessFailedEventHandler;
 
+use crate::lang::{ja, tr};
+
 /// Reloads closer together than this wait: a page that dies at once again is not reloaded in a
 /// tight loop, which would only eat the memory it died for.
 const SPACING: Duration = Duration::from_secs(10);
@@ -62,7 +64,7 @@ pub fn watch(window: &WebviewWindow) {
             }));
             let mut token = 0i64;
             if core.add_ProcessFailed(&handler, &mut token).is_err() {
-                crate::record::write("描画の見張りを付けられなかった");
+                crate::record::write(tr("描画の見張りを付けられなかった", "Could not watch the renderer"));
             }
         }
     });
@@ -72,7 +74,11 @@ fn act(app: &AppHandle, fix: Fix, kind: i32) {
     match fix {
         Fix::Nothing => {}
         Fix::Note => {
-            crate::record::write(&format!("WebView2 が落ちた（種類 {kind}）。窓は起こし直すまで描けない"));
+            crate::record::write(&if ja() {
+                format!("WebView2 が落ちた（種類 {kind}）。窓は起こし直すまで描けない")
+            } else {
+                format!("WebView2 failed (kind {kind}); the window cannot draw until the widget restarts")
+            });
         }
         Fix::Reload => {
             let wait = {
@@ -85,13 +91,17 @@ fn act(app: &AppHandle, fix: Fix, kind: i32) {
                 *last = Some(Instant::now() + wait);
                 wait
             };
-            crate::record::write(&format!("描画のプロセスが落ちた（種類 {kind}）。読み直す"));
+            crate::record::write(&if ja() {
+                format!("描画のプロセスが落ちた（種類 {kind}）。読み直す")
+            } else {
+                format!("The renderer process failed (kind {kind}); reloading")
+            });
             let app = app.clone();
             std::thread::spawn(move || {
                 std::thread::sleep(wait);
                 if let Some(w) = app.get_webview_window("main") {
                     if w.reload().is_err() {
-                        crate::record::write("読み直せなかった");
+                        crate::record::write(tr("読み直せなかった", "Could not reload"));
                     }
                 }
             });
@@ -107,6 +117,9 @@ mod tests {
     fn a_dead_page_is_reloaded_and_nothing_else_is() {
         assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED), Fix::Reload);
         assert_eq!(fix_for(COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED), Fix::Note);
-        assert_eq!(fix_for(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED), Fix::Nothing);
+        assert_eq!(
+            fix_for(webview2_com::Microsoft::Web::WebView2::Win32::COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED),
+            Fix::Nothing
+        );
     }
 }

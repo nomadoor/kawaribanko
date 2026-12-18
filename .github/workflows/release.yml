@@ -1,0 +1,77 @@
+name: release
+
+# A tag v* builds everything and publishes a GitHub release. Run by hand, it only builds and
+# keeps the files as the run's artifacts, to try the builds without publishing.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: kwb-winrun.exe
+        run: cargo build --release --manifest-path crates/winrun/Cargo.toml
+      - name: the widget's installer
+        working-directory: crates/widget
+        # tauri.release.json turns the bundle on (left off for everyday builds).
+        run: npx --yes @tauri-apps/cli@2 build --bundles nsis --config tauri.release.json
+      - name: collect
+        shell: bash
+        run: |
+          mkdir out
+          cp crates/winrun/target/release/kwb-winrun.exe out/
+          cp crates/widget/target/release/bundle/nsis/*-setup.exe out/kawaribanko-widget-setup.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: out/*
+
+  linux:
+    needs: windows
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-musl
+      - run: sudo apt-get update && sudo apt-get install -y musl-tools
+      # Static binaries: one build for every distribution, WSL included.
+      - run: cargo build --release --target x86_64-unknown-linux-musl
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows
+          path: windows
+      - name: pack
+        run: |
+          mkdir -p kawaribanko
+          cp target/x86_64-unknown-linux-musl/release/{kwb,kwb-comfy,kwb-agents} kawaribanko/
+          # The Windows helper goes beside kwb: inside WSL, kwb looks for it there.
+          cp windows/kwb-winrun.exe kawaribanko/
+          cp -r README.md README.ja.md LICENSE docs kawaribanko/
+          tar czf kawaribanko-x86_64-linux.tar.gz kawaribanko
+          cp windows/kawaribanko-widget-setup.exe .
+          sha256sum kawaribanko-x86_64-linux.tar.gz kawaribanko-widget-setup.exe > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release
+          path: |
+            kawaribanko-x86_64-linux.tar.gz
+            kawaribanko-widget-setup.exe
+            SHA256SUMS
+      - name: publish
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: >
+          gh release create "$GITHUB_REF_NAME" --title "$GITHUB_REF_NAME" --generate-notes
+          kawaribanko-x86_64-linux.tar.gz kawaribanko-widget-setup.exe SHA256SUMS

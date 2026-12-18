@@ -14,6 +14,7 @@
 //! carry the secret from `<home>/token`, which only the owner can read, and must not come from a
 //! browser.
 
+use kawaribanko_client::t;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{DirBuilder, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -25,7 +26,8 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use kawaribanko_proto::{
-    state_words, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status, CLIENT_HEADER,
+    state_words, DaemonInfo, Estimate, Gpu, GpuState, GpuUser, JobDetail, JobView, QueuedJob, RunningJob, Status,
+    CLIENT_HEADER,
 };
 use rusqlite::params;
 use serde_json::{json, Map, Value};
@@ -34,7 +36,9 @@ use crate::estimate::{estimate, remaining, written_after_steps, written_fraction
 use crate::gpu::{gpu_users, read_sample, OutsideDetector, Sample};
 use crate::http::{self, Request};
 use crate::order::{next_to_start, order, patience, Waiting};
-use crate::procs::{carries_token, cpu_seconds, describe_process, descendants, job_processes, process_start, signal_process, JOB_ENV};
+use crate::procs::{
+    carries_token, cpu_seconds, descendants, describe_process, job_processes, process_start, signal_process, JOB_ENV,
+};
 use crate::store::{random_hex, Job, Store, MAX_ETA};
 
 const AGING_S: f64 = 600.0;
@@ -47,43 +51,7 @@ const LEFT_MIB: i64 = 1024;
 
 // --- places -----------------------------------------------------------------------------------
 
-/// HOME, or the home in the user database when HOME is not set (a bare cron job, say).
-fn user_home() -> PathBuf {
-    if let Some(h) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
-        return PathBuf::from(h);
-    }
-    let mut pw: libc::passwd = unsafe { std::mem::zeroed() };
-    let mut found: *mut libc::passwd = std::ptr::null_mut();
-    let mut buf = vec![0 as libc::c_char; 16 << 10];
-    // SAFETY: getpwuid_r writes into the buffers we own and sets `found` on success.
-    let rc = unsafe { libc::getpwuid_r(libc::getuid(), &mut pw, buf.as_mut_ptr(), buf.len(), &mut found) };
-    if rc == 0 && !found.is_null() && !pw.pw_dir.is_null() {
-        // SAFETY: pw_dir points into `buf`, NUL-terminated.
-        let dir = unsafe { std::ffi::CStr::from_ptr(pw.pw_dir) };
-        use std::os::unix::ffi::OsStrExt;
-        return PathBuf::from(std::ffi::OsStr::from_bytes(dir.to_bytes()));
-    }
-    die("kawaribanko: HOME is not set and the user database has no home for this user".into())
-}
-
-fn expand(path: &str) -> PathBuf {
-    match path.strip_prefix("~") {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => user_home().join(rest.trim_start_matches('/')),
-        _ => PathBuf::from(path),
-    }
-}
-
-/// Absolute: the daemon runs with this folder as its working directory, so a relative path would
-/// point somewhere else for it than for the CLI that started it.
-pub fn home() -> PathBuf {
-    let raw = std::env::var("KAWARIBANKO_HOME").ok().filter(|h| !h.is_empty());
-    let path = raw.map(|h| expand(&h)).unwrap_or_else(|| user_home().join(".local/state/kawaribanko"));
-    std::fs::canonicalize(&path).or_else(|_| std::path::absolute(&path)).unwrap_or(path)
-}
-
-pub fn socket_path() -> PathBuf {
-    home().join("sock")
-}
+pub use kawaribanko_client::{home, open_token, read_token, socket_path, uid, user_home, valid_secret};
 
 pub fn port() -> u16 {
     std::env::var("KAWARIBANKO_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(7419)
@@ -111,11 +79,6 @@ fn say(line: &str) {
 fn die(msg: String) -> ! {
     eprintln!("{msg}");
     std::process::exit(1)
-}
-
-fn uid() -> u32 {
-    // SAFETY: getuid cannot fail.
-    unsafe { libc::getuid() }
 }
 
 /// Open the lock file, making its folder if needed, refusing a folder others can write to and a
@@ -151,31 +114,6 @@ pub fn prepare_home(path: &Path) {
             path.display()
         ));
     }
-}
-
-/// The secret as written in `<home>/token`. Opened without following a link and without
-/// blocking (a FIFO in its place must not hang the reader), and read only if it is a regular file.
-pub fn read_token(home: &Path) -> std::io::Result<String> {
-    Ok(open_token(home)?.0)
-}
-
-/// The value, and whether the file is the owner's alone.
-fn open_token(home: &Path) -> std::io::Result<(String, bool)> {
-    use std::io::Read;
-    let mut f =
-        OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(home.join("token"))?;
-    let m = f.metadata()?;
-    if !m.file_type().is_file() {
-        return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "token is not a regular file"));
-    }
-    let mine = m.uid() == uid() && m.mode() & 0o077 == 0;
-    let mut raw = Vec::new();
-    f.by_ref().take(1024).read_to_end(&mut raw)?;
-    Ok((String::from_utf8_lossy(&raw).trim().to_string(), mine))
-}
-
-pub fn valid_secret(value: &str) -> bool {
-    value.len() == 64 && value.bytes().all(|c| matches!(c, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The owner's secret. It appears whole or not at all: written to a temporary file, then renamed
@@ -527,29 +465,30 @@ impl Core {
             let left = if self.main_over(&j).is_some() { Self::left_running(&j) } else { Vec::new() };
             let main = self.main_over(&j).filter(|_| !left.is_empty());
             JobDetail {
-            id: j.id,
-            label: j.label,
-            key: j.key,
-            cmd: j.cmd,
-            cwd: j.cwd,
-            session: j.session,
-            light: j.light,
-            after: j.after,
-            eta_declared: j.eta_declared,
-            state: j.state,
-            submitted_at: j.submitted_at,
-            started_at: j.started_at,
-            ended_at: j.ended_at,
-            exit_code: j.exit_code,
-            pid: j.pid,
-            cancel: j.cancel,
-            log: j.log,
-            reason: j.reason,
-            serve: j.serve,
-            vram_left: j.vram_left,
-            main_ended: main.map(|(_, at)| at),
-            left,
-        }}))
+                id: j.id,
+                label: j.label,
+                key: j.key,
+                cmd: j.cmd,
+                cwd: j.cwd,
+                session: j.session,
+                light: j.light,
+                after: j.after,
+                eta_declared: j.eta_declared,
+                state: j.state,
+                submitted_at: j.submitted_at,
+                started_at: j.started_at,
+                ended_at: j.ended_at,
+                exit_code: j.exit_code,
+                pid: j.pid,
+                cancel: j.cancel,
+                log: j.log,
+                reason: j.reason,
+                serve: j.serve,
+                vram_left: j.vram_left,
+                main_ended: main.map(|(_, at)| at),
+                left,
+            }
+        }))
     }
 
     /// "cancelled" (it was waiting), "stopping" (signalled), "running" (it started and only the
@@ -727,11 +666,10 @@ impl Core {
             return Ok(());
         }
         let left: Vec<String> = pids.into_iter().map(describe_process).collect();
-        let mut why = format!(
-            "コマンドは終わり、GPUもCPUも{}静かだったので、残った{}個のプロセスを置いて順番を返した: {}",
-            crate::cli::human(Some(self.cfg.left_quiet)),
-            left.len(),
-            left.join(" / ")
+        let (quiet, n, list) = (crate::cli::human(Some(self.cfg.left_quiet)), left.len(), left.join(" / "));
+        let mut why = t!(
+            "コマンドは終わり、GPUもCPUも{quiet}静かだったので、残った{n}個のプロセスを置いて順番を返した: {list}",
+            "the command ended and GPU and CPU stayed quiet for {quiet}, so the {n} processes it left were left running and the turn went on: {list}"
         );
         if let Some((cut, _)) = why.char_indices().nth(600) {
             why.truncate(cut);
@@ -868,6 +806,11 @@ impl Core {
             .stdin(Stdio::null())
             .stdout(out)
             .stderr(err);
+        // A job queued with no language of its own (over HTTP) speaks the daemon's in its log.
+        let says = |k: &str| env.iter().any(|(key, v)| key == k && !v.is_empty());
+        if !["KAWARIBANKO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"].into_iter().any(says) {
+            command.env("KAWARIBANKO_LANG", if kawaribanko_client::ja() { "ja" } else { "en" });
+        }
         // SAFETY: setsid and umask are async-signal-safe.
         unsafe {
             command.pre_exec(move || {
@@ -934,7 +877,9 @@ impl Core {
                 _ if job.state == "serving" && told => ("done", None),
                 _ if told => ("cancelled", None),
                 // Whatever its command returned, a server that never came up did not do its work.
-                _ if job.serve.is_some() && job.state != "serving" => ("failed", Some("準備ができる前に終わった")),
+                _ if job.serve.is_some() && job.state != "serving" => {
+                    ("failed", Some(t!("準備ができる前に終わった", "ended before it was ready")))
+                }
                 Some(0) => ("done", None),
                 Some(_) => ("failed", None),
                 None => ("lost", None), // the supervisor itself was killed: result unknown
@@ -1080,7 +1025,11 @@ impl Core {
         }
         self.store.tx(|s| {
             for (id, dep, dep_state) in &rows {
-                let reason = format!("先に終わるはずの #{dep} が {}", state_words(dep_state));
+                let reason = t!(
+                    "先に終わるはずの #{dep} が {}",
+                    "#{dep}, which had to end first, {}",
+                    state_words(dep_state, kawaribanko_client::ja())
+                );
                 s.exec(
                     "UPDATE jobs SET state='cancelled', ended_at=?, reason=?, env='{}' WHERE id=?",
                     params![now, reason, id],
@@ -1395,17 +1344,18 @@ impl Core {
         // Why "starts_in" is unknown, for the reader. This is a rough sum of the estimates ahead in
         // queue order; the real choice (light jobs side by side, dependencies pulled forward) is
         // next_to_start in order.rs, which this does not replay.
-        let mut why: Option<String> = ahead.is_none().then(|| "走っている作業の残りが分からない".into());
+        let mut why: Option<String> =
+            ahead.is_none().then(|| t!("走っている作業の残りが分からない", "the running job's time left is unknown"));
         let hold = self.store.hold()?;
         if hold {
             ahead = None;
-            why = Some("本人が止めている".into());
+            why = Some(t!("本人が止めている", "paused by the owner"));
         } else if self.detector.state != GpuState::Free {
             ahead = None;
             why = Some(if self.detector.state == GpuState::Outside {
-                "窓口の外でGPUが使われている".into()
+                t!("窓口の外でGPUが使われている", "the GPU is in use outside the queue")
             } else {
-                "GPUを測れない".into()
+                t!("GPUを測れない", "the GPU cannot be read")
             });
         }
         let (ids, rows, estimates) = self.ordered(now)?;
@@ -1417,7 +1367,10 @@ impl Core {
             if let Some(after) = job.after.filter(|a| !done_ok.contains(a)) {
                 if ahead.is_some() {
                     ahead = None;
-                    why = Some(format!("#{after} を待つ作業があり、順番が前後する"));
+                    why = Some(t!(
+                        "#{after} を待つ作業があり、順番が前後する",
+                        "a job waits for #{after}, so the order may shift"
+                    ));
                 }
             }
             let e = estimates[&i].clone();
@@ -1433,7 +1386,7 @@ impl Core {
                 match seconds {
                     Some(s) if (a + s).is_finite() => ahead = Some(a + s),
                     _ => {
-                        why = Some(format!("#{i} の見込みがない"));
+                        why = Some(t!("#{i} の見込みがない", "#{i} has no estimate"));
                         ahead = None;
                     }
                 }
@@ -1466,6 +1419,7 @@ impl Core {
                 .iter()
                 .map(|j| Self::view(j, Estimate::unknown()))
                 .collect(),
+            daemon: Some(DaemonInfo { version: env!("CARGO_PKG_VERSION").into(), pid: std::process::id() }),
         })
     }
 

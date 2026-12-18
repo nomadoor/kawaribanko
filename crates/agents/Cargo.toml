@@ -1,0 +1,13 @@
+[package]
+name = "kwb-agents"
+description = "kawaribanko for Claude Code: a hook that sends GPU work through the queue, and a status line (`kwb agents`)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+kawaribanko-client = { path = "../client" }
+serde.workspace = true
+# The owner's settings.json keeps the order of its keys when it is written back.
+serde_json = { workspace = true, features = ["preserve_order"] }
+toml = { version = "0.8", default-features = false, features = ["parse"] }

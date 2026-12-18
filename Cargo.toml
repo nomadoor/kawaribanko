@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/proto", "crates/kwb"]
+members = ["crates/proto", "crates/client", "crates/kwb", "crates/comfy", "crates/agents"]
 # The widget is built on Windows, with its own lock file.
 exclude = ["crates/widget", "crates/winrun"]
 

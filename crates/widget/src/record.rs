@@ -10,10 +10,13 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use crate::lang::{ja, tr};
+
 /// Past this size the record moves to `widget.old.log` and starts again.
 const KEEP: u64 = 256 * 1024;
-/// What the last line of an end the widget saw starts with.
-const END: &str = "終了";
+/// What the last line of an end the widget saw starts with, in either language (the language
+/// may change between runs).
+const ENDS: [&str; 2] = ["終了", "End"];
 
 fn path() -> Option<PathBuf> {
     std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("kawaribanko").join("widget.log"))
@@ -43,15 +46,19 @@ fn write_to(p: &Path, stamp: &str, what: &str) -> std::io::Result<()> {
 pub fn started() {
     if let Some(p) = path() {
         if fs::read_to_string(&p).is_ok_and(|t| !ended(&t)) {
-            write("前回は終了を書かずに消えた（強制終了、Windows のサインアウト、または落ちた）");
+            write(tr(
+                "前回は終了を書かずに消えた（強制終了、Windows のサインアウト、または落ちた）",
+                "The last run vanished without writing its end (killed, Windows sign-out, or a crash)",
+            ));
         }
     }
-    write(&format!("起動 {} (pid {})", env!("CARGO_PKG_VERSION"), std::process::id()));
+    let (version, pid) = (env!("CARGO_PKG_VERSION"), std::process::id());
+    write(&if ja() { format!("起動 {version} (pid {pid})") } else { format!("Start {version} (pid {pid})") });
 }
 
 /// The end of the widget, with why.
 pub fn ended_by(why: &str) {
-    write(&format!("{END}: {why}"));
+    write(&format!("{}: {why}", tr(ENDS[0], ENDS[1])));
 }
 
 /// Whether a record closes with an end the widget saw (or is empty).
@@ -59,7 +66,7 @@ fn ended(text: &str) -> bool {
     text.lines()
         .rev()
         .find(|l| !l.trim().is_empty() && !l.starts_with(' '))
-        .is_none_or(|l| l.contains(&format!(" {END}: ")))
+        .is_none_or(|l| ENDS.iter().any(|end| l.contains(&format!(" {end}: "))))
 }
 
 /// Writes a panic down before the usual handling (which, without a console, shows nothing).
@@ -68,15 +75,19 @@ fn ended(text: &str) -> bool {
 pub fn catch_panics() {
     let before = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let thread = std::thread::current().name().unwrap_or("名前なし").to_string();
+        let thread = std::thread::current().name().unwrap_or(tr("名前なし", "unnamed")).to_string();
         let what = info
             .payload()
             .downcast_ref::<&str>()
             .map(|s| s.to_string())
             .or_else(|| info.payload().downcast_ref::<String>().cloned())
-            .unwrap_or_else(|| "（中身の読めない panic）".into());
+            .unwrap_or_else(|| tr("（中身の読めない panic）", "(a panic with an unreadable message)").into());
         let at = info.location().map(|l| format!("{}:{}", l.file(), l.line())).unwrap_or_default();
-        write(&format!("panic（{thread} のスレッド、{at}）: {what}"));
+        write(&if ja() {
+            format!("panic（{thread} のスレッド、{at}）: {what}")
+        } else {
+            format!("panic (thread {thread}, {at}): {what}")
+        });
         before(info);
     }));
 }
@@ -108,6 +119,8 @@ mod tests {
         assert!(ended(""));
         assert!(ended("2026-12-10 10:00:00 起動 0.2.0 (pid 1)\n2026-12-10 11:00:00 終了: トレイの「終了」\n"));
         assert!(!ended("2026-12-10 10:00:00 起動 0.2.0 (pid 1)\n"));
+        assert!(ended("2026-12-10 10:00:00 Start 0.2.0 (pid 1)\n2026-12-10 11:00:00 End: the window closed\n"));
+        assert!(!ended("2026-12-10 10:00:00 Start 0.2.0 (pid 1)\n"));
         // An indented line belongs to the entry above it.
         assert!(!ended("2026-12-10 10:00:00 panic（main のスレッド、a.rs:1）: x\n    終了: y\n"));
     }

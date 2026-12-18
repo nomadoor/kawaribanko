@@ -19,6 +19,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 KWB = os.environ.get("KWB") or str(ROOT / "target" / "debug" / "kwb")
+# The messages these tests look for are the Japanese ones; EnglishTest checks the English.
+os.environ["KAWARIBANKO_LANG"] = "ja"
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
@@ -1424,14 +1426,19 @@ def windows_processes(marker, name="PING.EXE"):
 
 
 class HookTest(unittest.TestCase):
-    """`kwb hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
+    """`kwb agents hook`: Claude Code's PreToolUse hook turns away GPU work sent around the window."""
     tearDown, kwb = DaemonTest.tearDown, DaemonTest.kwb
 
     def setUp(self):
         DaemonTest.setUp(self)
 
-    def hook(self, command, tool="Bash"):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+    def hook(self, command, tool="Bash", rules=None):
+        env = self.d.env()
+        if rules is not None:
+            path = Path(self.d.home) / "hook.toml"
+            path.write_text(rules)
+            env["KAWARIBANKO_HOOK_RULES"] = str(path)
+        out = subprocess.run([KWB, "agents", "hook"], env=env, capture_output=True, text=True, timeout=10,
                              input=json.dumps({"tool_name": tool, "tool_input": {"command": command}}))
         self.assertEqual(out.returncode, 0, out.stderr)
         return json.loads(out.stdout)["hookSpecificOutput"] if out.stdout.strip() else None
@@ -1448,7 +1455,7 @@ class HookTest(unittest.TestCase):
         self.assertIsNone(self.hook("blender -b a.blend -f 1", tool="Write"))
 
     def test_input_it_cannot_read_passes(self):
-        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+        out = subprocess.run([KWB, "agents", "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
                              input="not json")
         self.assertEqual((out.returncode, out.stdout), (0, ""))
 
@@ -1456,6 +1463,133 @@ class HookTest(unittest.TestCase):
         self.d.kill()
         self.d.proc.wait()
         self.assertIsNone(self.hook("python train.py"))
+
+    def test_antigravity_gets_its_own_shape_of_answer(self):
+        def ask(command):
+            out = subprocess.run([KWB, "agents", "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+                                 input=json.dumps({"toolCall": {"id": "t", "name": "run_command",
+                                                                "args": {"CommandLine": command}}}))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            return json.loads(out.stdout)
+        refused = ask("blender -b a.blend -f 1")
+        self.assertEqual(refused["decision"], "deny")
+        self.assertIn("kwb run", refused["reason"])
+        self.assertEqual(ask("ls -la"), {})
+
+    def test_the_old_name_kwb_hook_still_works(self):
+        out = subprocess.run([KWB, "hook"], env=self.d.env(), capture_output=True, text=True, timeout=10,
+                             input=json.dumps({"tool_name": "Bash", "tool_input": {"command": "blender -b a.blend -f 1"}}))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn('"deny"', out.stdout)
+
+    def test_the_owners_rules_add_to_the_ones_that_come_with_it(self):
+        mine = '[[rule]]\nwhat = "upscale"\nprograms = ["realesrgan"]\nflags = ["-i"]\n'
+        self.assertIn("upscale", self.hook("realesrgan -i a.png -o b.png", rules=mine)["permissionDecisionReason"])
+        self.assertIsNone(self.hook("realesrgan --list", rules=mine))
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules=mine))
+        only = "replace_defaults = true\n" + mine
+        self.assertIsNone(self.hook("blender -b a.blend -f 1", rules=only))
+
+    def test_a_broken_rules_file_keeps_the_ones_that_come_with_it_and_says_so(self):
+        self.assertIsNotNone(self.hook("blender -b a.blend -f 1", rules="[[rule]\nnonsense"))
+        env = self.d.env()
+        env["KAWARIBANKO_HOOK_RULES"] = str(Path(self.d.home) / "hook.toml")
+        out = subprocess.run([KWB, "agents", "rules"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 1)
+        self.assertIn("hook.toml", out.stdout)
+        self.assertIn("blender", out.stdout)
+
+
+class EnglishTest(unittest.TestCase):
+    """Outside a Japanese locale, kwb speaks English, in the CLI and in the job's log."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+
+    def kwb(self, *args):
+        env = dict(self.d.env(), KAWARIBANKO_LANG="en")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=15)
+
+    def test_the_cli_and_the_log_speak_english(self):
+        self.assertIn("Wait for the turn", self.kwb("--help").stdout)
+        self.kwb("holder", "models", "--", "true")
+        out = self.kwb("run", "--", "echo", "hi")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("queued #1", out.stderr)
+        log = Path(self.d.job(1)["log"]).read_text()
+        self.assertIn("letting go models", log)
+        self.assertIn("#1 succeeded, exit code 0", self.kwb("show", "1").stdout)
+
+
+class SetupTest(unittest.TestCase):
+    """`kwb setup` and `kwb doctor`, with the integrations' own setup and doctor."""
+    tearDown = DaemonTest.tearDown
+
+    def setUp(self):
+        DaemonTest.setUp(self)
+        self.config = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.config, True)
+
+    def kwb(self, *args):
+        # A HOME of its own: setup finds Codex and Antigravity by their folders there.
+        env = dict(self.d.env(), HOME=str(self.config / "home"), XDG_CONFIG_HOME=str(self.config),
+                   CLAUDE_CONFIG_DIR=str(self.config / "claude"))
+        env.pop("KAWARIBANKO_LANG")
+        return subprocess.run([KWB, *args], env=env, capture_output=True, text=True, timeout=30)
+
+    def test_setup_writes_the_language_and_sets_up_claude_code(self):
+        out = self.kwb("setup", "--yes", "--lang", "en")
+        self.assertIn('lang = "en"', (self.config / "kawaribanko" / "config.toml").read_text())
+        settings = json.loads((self.config / "claude" / "settings.json").read_text())
+        hook = settings["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertIn("kwb-agents", hook)
+        self.assertIn("kwb-agents", settings["statusLine"]["command"])
+        self.assertIn("✓", out.stdout)
+        doctor = self.kwb("doctor")
+        self.assertIn("✓ Claude Code's hook", doctor.stdout)
+        again = self.kwb("setup", "--yes")
+        self.assertIn("set up already", again.stdout)
+
+    def test_setup_puts_the_hook_in_codex_and_antigravity_when_they_are_there(self):
+        home = self.config / "home"
+        (home / ".codex").mkdir(parents=True)
+        (home / ".gemini" / "antigravity-cli").mkdir(parents=True)
+        out = self.kwb("setup", "--yes", "--lang", "en")
+        codex = json.loads((home / ".codex" / "hooks.json").read_text())
+        self.assertIn("kwb-agents", codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"])
+        self.assertIn("/hooks", out.stdout)
+        agy = json.loads((home / ".gemini" / "config" / "hooks.json").read_text())
+        self.assertEqual(agy["kawaribanko"]["PreToolUse"][0]["matcher"], "run_command")
+        self.assertIn("✓ Antigravity's hook", self.kwb("doctor").stdout)
+
+    def test_an_old_comfy_registration_is_fixed(self):
+        self.kwb("holder", "ComfyUI 127.0.0.1:8188", "--", "/old/kwb", "__comfy-free", "--host", "127.0.0.1",
+                 "--port", "8188")
+        self.assertNotEqual(self.kwb("comfy", "doctor").returncode, 0)
+        self.assertEqual(self.kwb("comfy", "setup", "--yes").returncode, 0)
+        release = self.kwb("holder", "ComfyUI 127.0.0.1:8188").stdout.split()
+        self.assertTrue(release[0].endswith("kwb-comfy"), release)
+        self.assertEqual(release[1:], ["__free", "--host", "127.0.0.1", "--port", "8188"])
+
+
+class IntegrationTest(unittest.TestCase):
+    """`kwb NAME` runs the program kwb-NAME, as git does."""
+
+    def test_an_unknown_name_is_said_with_the_program_looked_for(self):
+        out = subprocess.run([KWB, "nosuch", "x"], capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 2)
+        self.assertIn("kwb-nosuch", out.stderr)
+
+    def test_the_integration_is_told_which_kwb_called_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp) / "kwb-echo"
+            tool.write_text('#!/bin/sh\necho "$KWB" "$@"\n')
+            tool.chmod(0o755)
+            env = dict(os.environ, PATH=f"{tmp}:{os.environ['PATH']}")
+            out = subprocess.run([KWB, "echo", "a", "b"], env=env, capture_output=True, text=True, timeout=10)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual(out.stdout.split(), [str(Path(KWB).resolve()), "a", "b"])
 
 
 @unittest.skipUnless(shutil.which("kwb-winrun.exe") and os.path.exists("/mnt/c/Windows/System32/cmd.exe"),

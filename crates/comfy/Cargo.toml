@@ -1,0 +1,13 @@
+[package]
+name = "kwb-comfy"
+description = "kawaribanko for ComfyUI: one generation as one job in the GPU queue (`kwb comfy`)"
+version.workspace = true
+edition.workspace = true
+license = "MIT"
+
+[dependencies]
+kawaribanko-client = { path = "../client" }
+serde_json.workspace = true
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+getrandom = "0.3"
