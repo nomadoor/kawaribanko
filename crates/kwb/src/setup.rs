@@ -130,6 +130,7 @@ pub fn setup(yes: bool, lang: Option<String>) -> i32 {
         report(false, &format!("--lang {l}: en / ja"));
         return 2;
     }
+    let mut ok = true;
     let lang = lang.or_else(|| config_value("lang")).unwrap_or_else(|| {
         let default = if kawaribanko_client::ja() { "ja" } else { "en" };
         choose("Language / 言語", &["en", "ja"], default, yes)
@@ -138,9 +139,11 @@ pub fn setup(yes: bool, lang: Option<String>) -> i32 {
         Ok(()) => {
             report(true, &format!("lang = {lang} ({})", kawaribanko_client::config_dir().join("config.toml").display()))
         }
-        Err(e) => report(false, &format!("config.toml: {e}")),
+        Err(e) => {
+            report(false, &format!("config.toml: {e}"));
+            ok = false;
+        }
     }
-    let mut ok = true;
     match (gpu_name(), gpu::read_sample()) {
         (Some(name), Some(_)) => report(true, &format!("GPU: {name}")),
         _ => {
@@ -164,10 +167,19 @@ pub fn setup(yes: bool, lang: Option<String>) -> i32 {
                     "動いている窓口は古い版（{v}、pid {pid}）。起こし直す？（走っている作業は続く）",
                     "the queue that runs is an old version ({v}, pid {pid}). Restart it? (running jobs go on)"
                 );
-                if confirm(&q, yes) && restart(pid) {
+                if !confirm(&q, yes) {
+                    report(
+                        true,
+                        &t!(
+                            "窓口は古い版のまま（起こし直さなかった）",
+                            "the queue stays the old version (not restarted)"
+                        ),
+                    );
+                } else if restart(pid) {
                     report(true, &t!("窓口を起こし直した", "restarted the queue"));
                 } else {
-                    report(false, &t!("窓口は古い版のまま", "the queue is still the old version"));
+                    ok = false;
+                    report(false, &t!("窓口を起こし直せなかった", "could not restart the queue"));
                 }
             }
             None => report(true, &t!("窓口が動いている", "the queue runs")),
@@ -181,7 +193,7 @@ pub fn setup(yes: bool, lang: Option<String>) -> i32 {
         }
     }
     if wsl() {
-        windows_helper(true);
+        ok &= windows_helper(true);
     }
     for (name, path) in integrations() {
         println!("-- kwb {name}");

@@ -807,7 +807,8 @@ impl Core {
             .stdout(out)
             .stderr(err);
         // A job queued with no language of its own (over HTTP) speaks the daemon's in its log.
-        if !env.iter().any(|(k, _)| ["KAWARIBANKO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"].contains(&k.as_str())) {
+        let says = |k: &str| env.iter().any(|(key, v)| key == k && !v.is_empty());
+        if !["KAWARIBANKO_LANG", "LC_ALL", "LC_MESSAGES", "LANG"].into_iter().any(says) {
             command.env("KAWARIBANKO_LANG", if kawaribanko_client::ja() { "ja" } else { "en" });
         }
         // SAFETY: setsid and umask are async-signal-safe.

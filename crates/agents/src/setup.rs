@@ -94,7 +94,8 @@ fn me() -> String {
 
 /// A command that runs this program, and does nothing (never blocks) once it is gone.
 fn command(me: &str, what: &str) -> String {
-    let q = format!("\"{}\"", me.replace('"', "\\\""));
+    // Single quotes: nothing in the path ($, `, \\) is read by the shell.
+    let q = format!("'{}'", me.replace('\'', "'\\''"));
     format!("[ -x {q} ] && {q} {what} || true")
 }
 
@@ -114,7 +115,7 @@ fn ours(cmd: &str, what: &str) -> bool {
         }
     }
     let Some(program) = c.strip_suffix(what).and_then(|p| p.strip_suffix(' ')) else { return false };
-    let program = program.trim_matches('"');
+    let program = program.trim_matches(|c| c == '"' || c == '\'');
     if program.contains(|ch: char| ch.is_whitespace() || ";|&<>()`".contains(ch)) {
         return false;
     }
@@ -268,8 +269,13 @@ fn setup_one(target: &Target, me: &str, yes: bool) -> i32 {
                 return 1;
             }
         },
-        Err(_) => Value::Object(Map::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Value::Object(Map::new()),
+        Err(e) => {
+            report(false, &t!("{} が読めない（{e}）", "cannot read {} ({e})", path.display()));
+            return 1;
+        }
     };
+    let read_at_first = std::fs::read(path).ok();
     let (new, said) = (target.with_ours)(old.clone(), me);
     if new == old || (target.done)(&old, me) {
         report(true, &t!("{name} にはもう入っている", "{name} is set up already"));
@@ -279,6 +285,12 @@ fn setup_one(target: &Target, me: &str, yes: bool) -> i32 {
     if !confirm(&q, yes) {
         report(true, &t!("{name} には入れなかった", "{name} was left as it is"));
         return 0;
+    }
+    // Changed by someone else while the question was open: what was made from the old one
+    // would lose that change.
+    if std::fs::read(path).ok() != read_at_first {
+        report(false, &t!("{} が途中で変わった。もう一度", "{} changed meanwhile; run again", path.display()));
+        return 1;
     }
     if path.exists() {
         let _ = std::fs::copy(path, path.with_extension("json.bak"));
@@ -388,8 +400,8 @@ mod tests {
         let pre = new["hooks"]["PreToolUse"].as_array().unwrap();
         assert_eq!(pre.len(), 2);
         assert_eq!(pre[0]["matcher"], "Write");
-        assert_eq!(pre[1]["hooks"][0]["command"], "[ -x \"/b/kwb-agents\" ] && \"/b/kwb-agents\" hook || true");
-        assert_eq!(new["statusLine"]["command"], "[ -x \"/b/kwb-agents\" ] && \"/b/kwb-agents\" line || true");
+        assert_eq!(pre[1]["hooks"][0]["command"], "[ -x '/b/kwb-agents' ] && '/b/kwb-agents' hook || true");
+        assert_eq!(new["statusLine"]["command"], "[ -x '/b/kwb-agents' ] && '/b/kwb-agents' line || true");
         // Once in, again changes nothing.
         assert_eq!(with_ours(new.clone(), "/b/kwb-agents").0, new);
         assert_eq!(present(&new, "/b/kwb-agents"), (true, true));
@@ -399,7 +411,7 @@ mod tests {
     fn only_our_own_commands_count_as_ours() {
         assert!(ours("[ -x \"$HOME/.cargo/bin/kwb\" ] && \"$HOME/.cargo/bin/kwb\" hook || true", "hook"));
         assert!(ours("kwb line", "line"));
-        assert!(ours("[ -x \"/b/kwb-agents\" ] && \"/b/kwb-agents\" line || true", "line"));
+        assert!(ours("[ -x '/b/kwb-agents' ] && '/b/kwb-agents' line || true", "line"));
         assert!(!ours("my-status.sh; kwb status | head -1; echo line", "line"));
         assert!(!ours("git hook-runner kwb", "hook"));
         assert!(!ours("my.sh; /usr/bin/kwb line", "line"));
@@ -422,11 +434,20 @@ mod tests {
     }
 
     #[test]
+    fn a_path_with_shell_characters_is_quoted_as_it_is() {
+        assert_eq!(
+            command("/a/$x/it's/kwb-agents", "hook"),
+            "[ -x '/a/$x/it'\\''s/kwb-agents' ] && '/a/$x/it'\\''s/kwb-agents' hook || true"
+        );
+        assert!(ours(&command("/b/kwb-agents", "hook"), "hook"));
+    }
+
+    #[test]
     fn our_old_status_line_keeps_its_other_keys() {
         let old = json!({"statusLine": {"type": "command", "command": "kwb line", "padding": 0}});
         let (new, _) = with_ours(old, "/b/kwb-agents");
         assert_eq!(new["statusLine"]["padding"], 0);
-        assert_eq!(new["statusLine"]["command"], "[ -x \"/b/kwb-agents\" ] && \"/b/kwb-agents\" line || true");
+        assert_eq!(new["statusLine"]["command"], "[ -x '/b/kwb-agents' ] && '/b/kwb-agents' line || true");
     }
 
     #[test]
