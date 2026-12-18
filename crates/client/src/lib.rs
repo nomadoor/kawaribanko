@@ -229,15 +229,35 @@ pub fn kwb() -> PathBuf {
     PathBuf::from("kwb")
 }
 
+use std::sync::atomic::{AtomicU8, Ordering};
+
 // --- language ---------------------------------------------------------------------------------
 
 /// Whether people are spoken to in Japanese, decided once: `KAWARIBANKO_LANG`, then `lang` in
 /// `~/.config/kawaribanko/config.toml` (what `kwb setup` writes), then the locale (`LC_ALL`,
 /// `LC_MESSAGES`, `LANG`). Anything but `ja…` is English.
 pub fn ja() -> bool {
-    static JA: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *JA.get_or_init(|| lang_from(|k| std::env::var(k).ok(), config_value("lang")).starts_with("ja"))
+    match LANG_NOW.load(Ordering::Relaxed) {
+        EN => false,
+        JA => true,
+        _ => {
+            let ja = lang_from(|k| std::env::var(k).ok(), config_value("lang")).starts_with("ja");
+            use_lang(if ja { "ja" } else { "en" });
+            ja
+        }
+    }
 }
+
+/// Speaks `lang` (`ja…` or anything else for English) for the rest of this run, whatever
+/// [`ja`] decided before. `kwb setup --lang` uses it so its own later lines follow the choice.
+pub fn use_lang(lang: &str) {
+    LANG_NOW.store(if lang.to_ascii_lowercase().starts_with("ja") { JA } else { EN }, Ordering::Relaxed);
+}
+
+const EN: u8 = 1;
+const JA: u8 = 2;
+/// 0 until decided, then [`EN`] or [`JA`].
+static LANG_NOW: AtomicU8 = AtomicU8::new(0);
 
 fn lang_from(env: impl Fn(&str) -> Option<String>, configured: Option<String>) -> String {
     let set = |v: Option<String>| v.filter(|v| !v.is_empty());
