@@ -7,6 +7,12 @@
 //! generation draw far more, and those are what the queue keeps apart; games and other things the
 //! owner plays with by hand are not protected. Where power cannot be read, utilization decides.
 //!
+//! One kind of work draws little power: a training whose memory spilled out of VRAM waits on
+//! copies most of the time (measured on 2026-12-23: 70-76 W of 450 W at 98-100% utilization).
+//! Its clock stays up, so for a card that is busy all the time (SPILLED_UTIL) utilization times
+//! the clock's share of its maximum counts as well. Over 32 hours of recorded readings, half of
+//! them with a model loaded, that added 101 seconds to 80 minutes of outside use.
+//!
 //! Stopping needs `stop_after` high samples in a row and going back needs `resume_after` quiet
 //! ones, so a short spike or gap does not flip the state. An unreadable sample is "unmeasurable",
 //! never zero.
@@ -33,6 +39,8 @@ use std::time::{Duration, Instant};
 
 use kawaribanko_proto::{GpuState, GpuUser};
 
+/// Utilization from which a low power draw may be a spilled training. A video or a browser stays below.
+const SPILLED_UTIL: i64 = 90;
 const WINDOWS_SMI: &str = "/mnt/c/Windows/System32/nvidia-smi.exe";
 /// Windows programs that use the GPU all day for drawing their own windows; never worth listing.
 const WINDOWS_NOISE: [&str; 6] =
@@ -45,12 +53,16 @@ pub struct Sample {
     pub mem_total: Option<i64>,
     /// Power draw as a percentage of the power limit.
     pub power: Option<f64>,
+    /// The clock as a percentage of its maximum.
+    pub clock: Option<f64>,
 }
 
 impl Sample {
     /// What the outside judgement compares with its line.
     fn load(&self) -> f64 {
-        self.power.unwrap_or(self.util as f64)
+        let util = self.util as f64;
+        self.power
+            .map_or(util, |p| p.max(self.clock.filter(|_| self.util >= SPILLED_UTIL).map_or(0.0, |c| util * c / 100.0)))
     }
 }
 
@@ -125,7 +137,8 @@ fn which_in(name: &str, path: &std::ffi::OsStr) -> Option<String> {
     })
 }
 
-const QUERY: &str = "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit";
+const QUERY: &str =
+    "--query-gpu=utilization.gpu,memory.used,memory.total,power.draw,power.limit,clocks.sm,clocks.max.sm";
 
 pub fn smi() -> String {
     which("nvidia-smi").unwrap_or_else(|| "/usr/lib/wsl/lib/nvidia-smi".into())
@@ -218,11 +231,11 @@ pub fn parse_sample(line: &str) -> Option<Sample> {
     if !(0..=100).contains(&util) {
         return None;
     }
-    let power = match (real(3), real(4)) {
-        (Some(draw), Some(limit)) if draw >= 0.0 && limit > 0.0 => Some(100.0 * draw / limit),
+    let share = |i: usize| match (real(i), real(i + 1)) {
+        (Some(now), Some(most)) if now >= 0.0 && most > 0.0 => Some(100.0 * now / most),
         _ => None,
     };
-    Some(Sample { util, mem_used: num(1), mem_total: num(2), power })
+    Some(Sample { util, mem_used: num(1), mem_total: num(2), power: share(3), clock: share(5) })
 }
 
 pub struct OutsideDetector {
@@ -351,7 +364,7 @@ mod tests {
 
     /// A sample at `power` percent of the power limit, with utilization at `util`.
     fn at(util: i64, power: f64) -> Option<Sample> {
-        Some(Sample { util, mem_used: Some(0), mem_total: Some(24564), power: Some(power) })
+        Some(Sample { util, mem_used: Some(0), mem_total: Some(24564), power: Some(power), clock: None })
     }
 
     impl Feeder {
@@ -406,7 +419,7 @@ mod tests {
     #[test]
     fn without_a_power_reading_utilization_decides() {
         let mut d = Feeder::new();
-        let bare = |util| Some(Sample { util, mem_used: None, mem_total: None, power: None });
+        let bare = |util| Some(Sample { util, mem_used: None, mem_total: None, power: None, clock: None });
         d.feed(&[bare(0), bare(0), bare(0)], false);
         assert_eq!(d.feed(&[bare(90), bare(90)], false), Outside);
     }
@@ -472,10 +485,24 @@ mod tests {
     }
 
     #[test]
+    fn a_spilled_training_is_busy_though_it_draws_little_power() {
+        let d = Feeder::new();
+        let quiet = |line| d.0.quiet(&parse_sample(line).unwrap());
+        assert!(!quiet("100, 22980, 24564, 70.50, 450.00, 1650, 3135"));
+        // the desktop drawn at idle clocks, and a loaded server that waits
+        assert!(quiet("60, 2980, 24564, 28.74, 450.00, 495, 3135"));
+        assert!(quiet("11, 20162, 24564, 50.94, 450.00, 1650, 3135"));
+        // a video played beside it holds the clock up
+        assert!(quiet("85, 20162, 24564, 50.94, 450.00, 1650, 3135"));
+        // a card that reports no clock is judged by power alone
+        assert!(quiet("100, 22980, 24564, 70.50, 450.00, [N/A], [N/A]"));
+    }
+
+    #[test]
     fn vram_not_available_still_gives_utilization() {
         assert_eq!(
             parse_sample("0, [N/A], [N/A]"),
-            Some(Sample { util: 0, mem_used: None, mem_total: None, power: None })
+            Some(Sample { util: 0, mem_used: None, mem_total: None, power: None, clock: None })
         );
     }
 

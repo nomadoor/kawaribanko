@@ -40,7 +40,7 @@ kwb status
 | `kwb run [--label] [--key] [--eta 40m] [--light] [--after ID] [--uses NAME] [--detach] [--quiet] [--wait-limit 8m] -- CMD...` | Wait for the turn, then run |
 | `kwb comfy WORKFLOW.json --port N [--host H] [--label] [--key] [--eta] [--detach] ...` | Send one ComfyUI generation in its turn, as one job until it finishes |
 | `kwb status [--json]` | What runs, the queue, when each job should start, what ended lately |
-| `kwb wait ID [--timeout 8m] [--logs]` | Wait until the job ends; exit with its exit code |
+| `kwb wait ID [--timeout 8m] [--logs]` | Wait until the job ends, or its command fails; exit with its exit code |
 | `kwb logs ID [-f] [--tail N] [--timeout 8m]` | The job's log. `-f`, like `kwb wait --logs`, returns after 8 minutes outside a terminal |
 | `kwb show ID [--json]` | One job: state, exit code, reason, log, VRAM it left held |
 | `kwb hold` / `kwb release` | Pause / resume. Running jobs run to the end; nothing new starts |
@@ -63,6 +63,7 @@ The language is taken from `KAWARIBANKO_LANG`, then `lang` in `config.toml`, the
 - Called from outside a terminal (Claude Code's Bash tool, say), `kwb run`, `kwb wait` and `kwb logs -f` return after 8 minutes and leave the job running (`0` for no limit), with exit code 75. Go on with `kwb wait ID`, follow with `kwb logs ID -f`. Use `--detach` for jobs known to be long
 - Stopped while waiting (Ctrl-C, SIGTERM, SIGHUP), the job is cancelled. Stopped once it runs, only the watching stops; the job goes on
 - To avoid queueing the same job twice, pass a fixed mark as `--submit-id`. The same mark is the same job
+- When the command itself fails while something it started still runs (a follower that stopped watching a training), `kwb run`, `kwb wait` and `kwb logs -f` return at once with the command's exit code. The job goes on and keeps its turn, and `kwb wait` returns at once again; `kwb status` shows when it is over. A command that ended with 0 is waited for together with what it left
 - A cancelled job exits 130; one ended by a signal, 128+N
 - If a job leaves at least 1 GB more VRAM held than at its lowest while it ran, `kwb run` and `kwb show` say so. It is the sign of a server left behind unregistered; start such servers with `kwb serve`
 
@@ -140,6 +141,7 @@ A holder is something that waits with models loaded on the GPU (ComfyUI, a model
 - Jobs behind a heavy job waiting on `--after` do not overtake it; only the jobs it waits for go first
 - When the queue has given no turn but the GPU draws 20% or more of its power limit for 5 readings in a row (5 seconds), that is work outside the queue, and nothing new starts until 10 quiet readings. If the GPU cannot be read, nothing starts
   - Power, not utilization: a browser or a light game raises utilization to 30-70% at low clocks while drawing a few percent of the limit. Renders, trainings and generations go far above 20%. GPUs that report no power are judged by utilization against the same line
+  - From 90% utilization, utilization times the clock's share of its maximum counts against the same line too: a training whose memory spilled out of VRAM draws little power at full utilization
   - Work a person is doing by hand (a game) is not protected; queued work may start on top of it
 - Outside use is judged only while no job of the queue runs: under our own load, someone else's use cannot be told apart. To use the GPU by hand while the queue is busy, pause it (running jobs run to their end, and nothing new starts)
 - After a job ends, one reading taken after its processes are gone is looked at; if it is quiet, the next job starts (2-3 seconds). At 20% or more, the job is taken to have left work going (a training in a container it was only following), and the next job does not start; if it goes on, it is outside use

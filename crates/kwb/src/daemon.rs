@@ -486,6 +486,7 @@ impl Core {
                 serve: j.serve,
                 vram_left: j.vram_left,
                 main_ended: main.map(|(_, at)| at),
+                main_exit: main.map(|(code, _)| i64::from(code)),
                 left,
             }
         }))
@@ -1707,7 +1708,7 @@ mod tests {
         let now = mono();
         Reading {
             number,
-            sample: Some(Sample { util, mem_used: Some(0), mem_total: Some(1), power: None }),
+            sample: Some(Sample { util, mem_used: Some(0), mem_total: Some(1), power: None, clock: None }),
             began: began.unwrap_or(now),
             finished: now,
         }
