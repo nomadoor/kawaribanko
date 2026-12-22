@@ -27,6 +27,8 @@ use crate::daemon;
 use crate::http;
 
 const DAEMON_LOG_MAX: u64 = 10 << 20; // bytes of daemon.log before it is rotated
+/// Seconds what a failed command left gets to end by itself before the caller is told of it.
+const LEFT_GRACE: f64 = 2.0;
 const STILL_RUNNING: i32 = 75; // EX_TEMPFAIL: stopped watching; the job goes on
 
 const EPILOG_JA: &str = "\
@@ -129,7 +131,7 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
-    /// Wait until the job ends and exit with its exit code
+    /// Wait until the job ends, or its command fails, and exit with its exit code
     Wait {
         id: i64,
         /// Return after waiting this long (exit 75). Default 8m outside a terminal, 0 for no limit
@@ -239,7 +241,7 @@ const HELP_JA: &[(&str, &str, &str)] = &[
     ("serve", "wait_limit", "これだけ見たら戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
     ("serve", "cmd", "起こすコマンド（-- のあとに書く）"),
     ("status", "", "いまの様子"),
-    ("wait", "", "作業が終わるまで待ち、その終了コードで戻る"),
+    ("wait", "", "作業が終わるか、コマンドが失敗するまで待ち、その終了コードで戻る"),
     ("wait", "timeout", "これだけ待ったら戻る（終了コード75）。端末でなければ既定8m、0で無制限"),
     ("wait", "logs", "待つあいだログを流す"),
     ("logs", "", "作業のログ"),
@@ -991,6 +993,20 @@ fn follow(id: i64, limit: Option<f64>, mut quiet: bool, cancel_while_queued: boo
                 eprintln!("kawaribanko: {words}");
             }
             return exit_code_of(&j);
+        }
+        // The command gave up on what it started (a follower that saw its training slow down): the
+        // caller hears it now, not when the rest ends. With 0 nothing is wrong, and the job's end
+        // is waited for. What ends by itself moments later (a log filter) still gets to.
+        let settled = j.main_ended.is_some_and(|at| now_secs() - at >= LEFT_GRACE);
+        if let Some(code) = j.main_exit.filter(|&c| c != 0 && settled) {
+            eprintln!(
+                "{}",
+                t!(
+                    "\nkawaribanko: #{id} のコマンドは終了コード {code} で終わったが、起こしたものがまだ動いていて、順番も持ったまま。中身は kwb show {id}、止めるなら kwb cancel {id}",
+                    "\nkawaribanko: the command of #{id} ended with exit code {code}, but what it started still runs and keeps the turn. See kwb show {id}; stop it with kwb cancel {id}"
+                )
+            );
+            return code as i32;
         }
         if watch.over() {
             return still_running(id); // only stops watching, waiting or not

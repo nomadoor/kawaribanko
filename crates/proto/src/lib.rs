@@ -148,6 +148,9 @@ pub struct JobDetail {
     /// When the command itself ended while what it started still runs (epoch seconds).
     #[serde(default)]
     pub main_ended: Option<f64>,
+    /// The command's own exit code then. `exit_code` stays empty until the job ends.
+    #[serde(default)]
+    pub main_exit: Option<i64>,
     /// What it left running then: "pid command" each.
     #[serde(default)]
     pub left: Vec<String>,

@@ -1250,6 +1250,46 @@ class LeftTest(unittest.TestCase):
         os.kill(pid, 0)  # left running, not stopped
         os.kill(pid, 9)
 
+    def test_a_command_that_failed_returns_to_its_caller_while_what_it_left_keeps_the_turn(self):
+        # A spilled training: full utilization, little power (70 W of 450 W).
+        self.gpu.write_text("100,22980,24564,70.5,450,1650,3135")
+        out = DaemonTest.kwb(self, "run", "--wait-limit", "0", "--", "sh", "-c", "echo look; sleep 61.4827 & exit 3")
+        self.assertEqual(out.returncode, 3, out.stderr)
+        self.assertIn("look", out.stdout)
+        self.assertIn("順番も持ったまま", out.stderr)
+        a = self.d.get("/status")["running"][0]["id"]
+        self.assertEqual(DaemonTest.kwb(self, "wait", str(a)).returncode, 3)
+        b = self.d.submit(["true"])
+        time.sleep(2.5)  # past LEFT_QUIET
+        self.assertEqual((self.state(a), self.state(b)), ("running", "queued"))
+        self.assertIsNone(self.d.job(a)["exit_code"])
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(b) == "done", timeout=15)
+        self.assertEqual((self.state(a), self.d.job(a)["exit_code"]), ("failed", 3))
+        os.kill(int(self.d.job(a)["reason"].split(" sleep 61.4827")[0].split()[-1]), 9)
+
+    def test_a_failed_command_whose_helper_ends_moments_later_is_waited_for(self):
+        out = DaemonTest.kwb(self, "run", "--", "sh", "-c", "(sleep 1; echo LASTLINE) & exit 1")
+        self.assertEqual(out.returncode, 1, out.stderr)
+        self.assertIn("LASTLINE", out.stdout)
+        self.assertNotIn("順番も持ったまま", out.stderr)
+
+    def test_a_training_left_outside_the_job_holds_the_next_one(self):
+        # Its follower ended and left nothing marked: only the GPU shows that it goes on.
+        self.gpu.write_text("100,22980,24564,70.5,450,1650,3135")
+        a = self.d.submit(["sh", "-c", "exit 3"])
+        b = self.d.submit(["true"])
+        until(lambda: self.state(a) == "failed")
+        time.sleep(1.5)
+        self.assertEqual(self.state(b), "queued")
+        self.gpu.write_text("0,500,24564")
+        until(lambda: self.state(b) == "done")
+
+    def test_a_command_that_ended_well_is_waited_for_with_what_it_left(self):
+        out = DaemonTest.kwb(self, "run", "--", "sh", "-c", "(sleep 1; echo late) & exit 0")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("late", out.stdout)
+
     def test_what_works_on_the_cpu_keeps_the_turn(self):
         a = self.d.submit(["sh", "-c", "(while :; do :; done) & exit 0"])
         until(lambda: self.d.job(a)["main_ended"])
